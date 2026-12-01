@@ -2,6 +2,8 @@
     'use strict';
 
     let authBootstrapped = false;
+    const POST_LOGIN_PATH_KEY = 'evalrank_post_login_path';
+    const AUTH_MSG_KEY = 'evalrank_auth_msg';
 
     function setBootState(mode, errorMessage = '', configMessage = '') {
         const loader = document.getElementById('authBootLoader');
@@ -13,6 +15,9 @@
         if (loader) loader.classList.toggle('hidden', mode !== 'loading');
         if (loginView) loginView.classList.toggle('hidden', mode !== 'login');
         if (appRoot) appRoot.classList.toggle('hidden', mode !== 'app');
+        if (mode === 'login') {
+            document.title = 'Admin Login — EvalRank Pro';
+        }
 
         if (errorBox) {
             errorBox.textContent = errorMessage;
@@ -25,6 +30,16 @@
         if (window.lucide) lucide.createIcons();
     }
 
+    function normalizeLoginRootUrl() {
+        const currentPath = (location.pathname || '/').replace(/\/+$/, '') || '/';
+        if (currentPath !== '/' && currentPath !== '/score' && currentPath !== '/score.html') {
+            sessionStorage.setItem(POST_LOGIN_PATH_KEY, currentPath);
+        }
+        if (location.pathname !== '/' || location.search) {
+            history.replaceState(null, '', '/');
+        }
+    }
+
     async function mountAuthenticatedWorkspace(username) {
         if (authBootstrapped) return;
         const appRoot = document.getElementById('appProtectedRoot');
@@ -35,6 +50,7 @@
             cache: 'no-store'
         });
         if (shellRes.status === 401) {
+            normalizeLoginRootUrl();
             setBootState('login', 'Session expired. Please sign in again.');
             return;
         }
@@ -63,6 +79,13 @@
 
         authBootstrapped = true;
         setBootState('app');
+
+        const intendedPath = sessionStorage.getItem(POST_LOGIN_PATH_KEY);
+        sessionStorage.removeItem(POST_LOGIN_PATH_KEY);
+        if (intendedPath && intendedPath !== '/') {
+            history.replaceState(null, '', intendedPath);
+        }
+
         if (typeof window.initApp === 'function') {
             window.initApp();
         }
@@ -83,11 +106,12 @@
             const configNotice = data.configured === false
                 ? 'Server authentication is not configured yet. Set ADMIN_USERNAME, ADMIN_PASSWORD_HASH (or ADMIN_PASSWORD), and SESSION_SECRET.'
                 : '';
-            const expiredMsg = new URLSearchParams(location.search).get('expired') === '1'
-                ? 'Your session has expired. Please sign in again.'
-                : '';
-            setBootState('login', expiredMsg, configNotice);
+            const storedMsg = sessionStorage.getItem(AUTH_MSG_KEY) || '';
+            sessionStorage.removeItem(AUTH_MSG_KEY);
+            normalizeLoginRootUrl();
+            setBootState('login', storedMsg, configNotice);
         } catch (error) {
+            normalizeLoginRootUrl();
             setBootState('login', error.message || 'Unable to verify authentication session.');
         }
     }
@@ -120,12 +144,7 @@
                 return;
             }
             if (passwordInput) passwordInput.value = '';
-            if (location.search.includes('expired=1')) {
-                const cleanParams = new URLSearchParams(location.search);
-                cleanParams.delete('expired');
-                const nextSearch = cleanParams.toString();
-                history.replaceState(null, '', location.pathname + (nextSearch ? `?${nextSearch}` : ''));
-            }
+            sessionStorage.removeItem(AUTH_MSG_KEY);
             setBootState('loading');
             await mountAuthenticatedWorkspace(data.user?.username || username);
         } catch (error) {
@@ -144,21 +163,23 @@
         } catch (e) {
             // Ignore network errors on logout and clear UI unconditionally
         }
+        sessionStorage.removeItem(POST_LOGIN_PATH_KEY);
+        sessionStorage.removeItem(AUTH_MSG_KEY);
         authBootstrapped = false;
         const appRoot = document.getElementById('appProtectedRoot');
         if (appRoot) appRoot.innerHTML = '';
-        window.location.replace('/score');
+        window.location.replace('/');
     };
 
     window.handleUnauthorized = function (message) {
         authBootstrapped = false;
         const appRoot = document.getElementById('appProtectedRoot');
         if (appRoot) appRoot.innerHTML = '';
-        const target = `${location.pathname || '/score'}?expired=1`;
-        if (location.search.includes('expired=1')) {
+        if (message) sessionStorage.setItem(AUTH_MSG_KEY, message);
+        if (location.pathname === '/' && !location.search) {
             setBootState('login', message || 'Session expired. Please sign in again.');
         } else {
-            window.location.replace(target);
+            window.location.replace('/');
         }
     };
 
