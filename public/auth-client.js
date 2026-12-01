@@ -16,7 +16,7 @@
         if (loginView) loginView.classList.toggle('hidden', mode !== 'login');
         if (appRoot) appRoot.classList.toggle('hidden', mode !== 'app');
         if (mode === 'login') {
-            document.title = 'Admin Login — EvalRank Pro';
+            document.title = 'Admin Login — Preliminary Assessment';
         }
 
         if (errorBox) {

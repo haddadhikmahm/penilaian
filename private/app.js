@@ -1134,9 +1134,9 @@ function computeOverallRankedList() {
 // 4. NAVIGATION, SIDEBAR & HEADER CHROME RENDERING
 // =========================================================================
 const VIEW_ROUTES = {
-    grading: { path: '/score', file: 'score.html', title: 'Score Entry — EvalRank Pro' },
-    ranking: { path: '/analisis', file: 'analisis.html', title: 'Leaderboard & Analytics — EvalRank Pro' },
-    participants: { path: '/data_peserta', file: 'data_peserta.html', title: 'Participant Database — EvalRank Pro' }
+    grading: { path: '/score', file: 'score.html', title: 'Score Entry — Preliminary Assessment' },
+    ranking: { path: '/analisis', file: 'analisis.html', title: 'Leaderboard & Analytics — Preliminary Assessment' },
+    participants: { path: '/data_peserta', file: 'data_peserta.html', title: 'Participant Database — Preliminary Assessment' }
 };
 const viewHtmlCache = new Map();
 let currentActiveTab = 'grading';
@@ -2538,7 +2538,7 @@ async function exportOverallResultsToExcel() {
 
     const wb = XLSX.utils.book_new();
     const wsData = [];
-    wsData.push(['EVALRANK PRO — OVERALL ASSESSMENT REPORT']);
+    wsData.push(['PRELIMINARY ASSESSMENT — OVERALL ASSESSMENT REPORT']);
     wsData.push(['Scope', `All Exams (${appState.exams.length})`]);
     wsData.push(['Total Participants', rankedList.length]);
     wsData.push(['Evaluated Count', gradedList.length]);
@@ -2637,7 +2637,7 @@ async function exportResultsToExcel(targetExamId, silent = false) {
     const wsData = [];
 
     // Executive Header Block
-    wsData.push(['EVALRANK PRO — OFFICIAL ASSESSMENT REPORT']);
+    wsData.push(['PRELIMINARY ASSESSMENT — OFFICIAL ASSESSMENT REPORT']);
     wsData.push(['Exam Title', exam.title]);
     wsData.push(['Scoring Mode', isDirectMode ? 'Direct Score (0-100)' : 'Questions (Correct / Wrong)']);
     if (!isDirectMode) {
