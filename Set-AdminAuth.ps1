@@ -3,11 +3,11 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $envPath = Join-Path $root '.env.local'
 
-Write-Host '=== Setup Autentikasi Admin EvalRank Pro ===' -ForegroundColor Cyan
-$username = (Read-Host 'Masukkan Username Admin (misal: admin)').Trim()
-if (-not $username) { throw 'Username tidak boleh kosong.' }
+Write-Host '=== Admin Authentication Setup — Preliminary Assessment ===' -ForegroundColor Cyan
+$username = (Read-Host 'Enter Admin Username (e.g., admin)').Trim()
+if (-not $username) { throw 'Username cannot be empty.' }
 
-$secPass = Read-Host 'Masukkan Password Admin (disarankan >= 10 karakter)' -AsSecureString
+$secPass = Read-Host 'Enter Admin Password (recommended >= 10 characters)' -AsSecureString
 $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($secPass)
 try {
     $plainPass = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
@@ -15,7 +15,7 @@ try {
     [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
 }
 if ([string]::IsNullOrEmpty($plainPass) -or $plainPass.Length -lt 8) {
-    throw 'Password minimal 8 karakter demi keamanan.'
+    throw 'Password must be at least 8 characters long for security.'
 }
 
 $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
@@ -48,10 +48,10 @@ $content = @(
 [System.IO.File]::WriteAllText($envPath, $content + "`r`n", [System.Text.Encoding]::UTF8)
 
 Write-Host ''
-Write-Host 'Berhasil disimpan ke .env.local (aman, tidak ikut terupload ke Git/Vercel).' -ForegroundColor Green
-Write-Host 'Untuk Vercel (Project Settings -> Environment Variables), masukkan 3 variabel ini:' -ForegroundColor Yellow
+Write-Host 'Saved successfully to .env.local (ignored by Git and Vercel).' -ForegroundColor Green
+Write-Host 'For Vercel (Project Settings -> Environment Variables), add these 3 variables:' -ForegroundColor Yellow
 Write-Host "ADMIN_USERNAME=$username"
 Write-Host "ADMIN_PASSWORD_HASH=$passwordHash"
 Write-Host "SESSION_SECRET=$sessionSecret"
 Write-Host ''
-Write-Host 'Klik dua kali Buka EvalRank.bat untuk menerapkan konfigurasi di server lokal.'
+Write-Host 'Double-click Buka EvalRank.bat to apply this configuration on your local server.'

@@ -116,13 +116,13 @@ function Get-WorkbookContext {
         }
         $columns = @{
             name = & $findColumn @('nama lengkap', 'full name', 'participant name', 'nama', 'name', 'nama peserta') @('nama', 'name')
-            nrp = & $findColumn @('nip / nrp / nomor induk pegawai', 'nrp', 'nip') @('nrp', 'nip', 'nomor induk pegawai')
+            nrp = & $findColumn @('nip / nrp / nomor induk pegawai', 'nrp', 'nip', 'personnel id', 'service id', 'employee id') @('nrp', 'nip', 'nomor induk pegawai', 'personnel id', 'service id')
             rank = & $findColumn @('pangkat / golongan', 'pangkat', 'military rank', 'rank') @('pangkat', 'golongan', 'military rank')
             position = & $findColumn @('jabatan', 'position', 'role') @('jabatan', 'position')
             unit = & $findColumn @('satuan kerja / unit', 'satrad / unit', 'satrad', 'unit', 'satuan') @('satuan kerja', 'satrad', 'unit', 'instansi')
             number = & $findColumn @('no', 'nomor', 'no.') @()
         }
-        if ($columns.name -lt 0) { throw 'Nama column not found in the first worksheet.' }
+        if ($columns.name -lt 0) { throw 'Full Name column not found in the first worksheet.' }
 
         $participants = @()
         for ($rowIndex = 1; $rowIndex -lt $rows.Count; $rowIndex++) {
@@ -500,7 +500,9 @@ function Get-ExamsFromDisk {
                             $examObj.questionCount = $q
                         }
                     }
-                    if ($summary.ContainsKey('Passing Score (KKM)')) {
+                    if ($summary.ContainsKey('Passing Score')) {
+                        $examObj.passingScore = Get-NormalizedPassingScore $summary['Passing Score']
+                    } elseif ($summary.ContainsKey('Passing Score (KKM)')) {
                         $examObj.passingScore = Get-NormalizedPassingScore $summary['Passing Score (KKM)']
                     }
                 }

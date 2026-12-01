@@ -1,4 +1,4 @@
-// =========================================================================
+﻿// =========================================================================
 // 1. MILITARY RANK HIERARCHY & SORTING ENGINE (TNI AU / TNI)
 // =========================================================================
 const RANK_HIERARCHY_RULES = [
@@ -210,7 +210,7 @@ async function loadExamsFromLocalServer(silent = false) {
             if (response.status === 404) {
                 throw new Error('Local server is outdated. Please double-click Buka EvalRank.bat to restart the server.');
             }
-            throw new Error(result.error || 'Failed to read ujian folder.');
+            throw new Error(result.error || 'Failed to read exams folder.');
         }
         const examsRaw = Array.isArray(result.exams)
             ? result.exams
@@ -245,7 +245,7 @@ async function loadExamsFromLocalServer(silent = false) {
             renderAll();
         }
     } catch (error) {
-        console.error('Unable to load exams from ujian folder:', error);
+        console.error('Unable to load exams from folder:', error);
         if (!silent) showToast(`Failed to load exams from folder: ${error.message}`, 'error');
     } finally {
         examFolderSyncInFlight = false;
@@ -710,7 +710,7 @@ function getParticipantColumnIndexes(headerRow) {
         name: find(['nama lengkap', 'full name', 'participant name', 'nama', 'name', 'nama peserta'], ['nama', 'name']),
         rank: find(['pangkat / golongan', 'pangkat', 'military rank', 'rank'], ['pangkat', 'golongan', 'military rank']),
         position: find(['jabatan', 'position', 'role'], ['jabatan', 'position']),
-        nrp: find(['nip / nrp / nomor induk pegawai', 'nrp', 'nip'], ['nrp', 'nip', 'nomor induk pegawai']),
+        nrp: find(['nip / nrp / nomor induk pegawai', 'nrp', 'nip', 'personnel id', 'service id', 'employee id'], ['nrp', 'nip', 'nomor induk pegawai', 'personnel id', 'service id']),
         unit: find(['satuan kerja / unit', 'satrad / unit', 'satrad', 'unit', 'satuan'], ['satuan kerja', 'satrad', 'unit', 'instansi']),
         number: find(['no', 'nomor', 'no.'], [])
     };
@@ -1349,10 +1349,10 @@ function renderChromeAndMetrics() {
     document.getElementById('headerExamTitle').textContent = exam.title;
     if (mode === 'direct') {
         document.getElementById('headerQuestionBadge').textContent = 'Direct Score';
-        document.getElementById('headerFormulaHint').textContent = `Mode: Direct Score (0–100) • KKM: ${passingScore}`;
+        document.getElementById('headerFormulaHint').textContent = `Mode: Direct Score (0–100) • Passing Score: ${passingScore}`;
     } else {
         document.getElementById('headerQuestionBadge').textContent = `${exam.questionCount} Questions`;
-        document.getElementById('headerFormulaHint').textContent = `Scale: (Correct ÷ ${exam.questionCount}) × 100 • KKM: ${passingScore}`;
+        document.getElementById('headerFormulaHint').textContent = `Scale: (Correct ÷ ${exam.questionCount}) × 100 • Passing Score: ${passingScore}`;
     }
 
     // Live Progress & KPI Strip Metrics
@@ -1415,7 +1415,7 @@ function populateSatradFilterDropdowns() {
         const selectEl = document.getElementById(elId);
         if (!selectEl) return;
         const previousVal = selectEl.value;
-        selectEl.innerHTML = `<option value="all">All Units / Satrad (${uniqueUnits.length})</option>` +
+        selectEl.innerHTML = `<option value="all">All Units (${uniqueUnits.length})</option>` +
             uniqueUnits.map(u => `<option value="${escapeHtml(u)}">${escapeHtml(u)}</option>`).join('');
         if (previousVal === 'all' || uniqueUnits.includes(previousVal)) {
             selectEl.value = previousVal;
@@ -1495,10 +1495,10 @@ function renderGradingTable() {
 
     thead.innerHTML = `<tr>
         <th class="py-3 px-4 w-12 text-center">#</th>
-        <th class="py-3 px-4 min-w-[145px]">NRP</th>
+        <th class="py-3 px-4 min-w-[145px]">Personnel ID</th>
         <th class="py-3 px-4 min-w-[100px]">Military Rank</th>
         <th class="py-3 px-4 min-w-[190px]">Full Name</th>
-        <th class="py-3 px-4 min-w-[155px]">Satrad / Unit</th>
+        <th class="py-3 px-4 min-w-[155px]">Unit</th>
         <th class="py-3 px-4 text-center min-w-[225px]">${isDirectMode ? 'Direct Score (0–100)' : 'Correct Answers'}</th>
         <th class="py-3 px-4 text-right min-w-[165px]">Final Score (0–100)</th>
     </tr>`;
@@ -1800,10 +1800,10 @@ function renderRankingTab() {
     if (rankingThead) {
         rankingThead.innerHTML = `<tr>
             <th class="py-3 px-4 w-16 text-center">Rank #</th>
-            <th class="py-3 px-4 min-w-[145px]">NRP</th>
+            <th class="py-3 px-4 min-w-[145px]">Personnel ID</th>
             <th class="py-3 px-4 min-w-[100px]">Military Rank</th>
             <th class="py-3 px-4 min-w-[190px]">Full Name</th>
-            <th class="py-3 px-4 min-w-[155px]">Satrad / Unit</th>
+            <th class="py-3 px-4 min-w-[155px]">Unit</th>
             ${isDirectMode ? '' : `<th class="py-3 px-4 text-center">${middleColLabel}</th>`}
             <th class="py-3 px-4 text-right">${isOverallMode ? 'Average' : 'Final Score'}</th>
             <th class="py-3 px-4 text-center">Status</th>
@@ -1812,7 +1812,7 @@ function renderRankingTab() {
 
     if (!hasExams || (!isOverallMode && !selectedExam)) {
         avgEl.textContent = '0.00';
-        avgPassingNoteEl.textContent = 'KKM: -';
+        avgPassingNoteEl.textContent = 'Passing Score: -';
         passedCountEl.textContent = '0';
         passedRateEl.textContent = '0%';
         failedCountEl.textContent = '0';
@@ -1843,9 +1843,9 @@ function renderRankingTab() {
         const avgKkm = appState.exams.length > 0
             ? formatCleanNumber(appState.exams.reduce((sum, ex) => sum + getExamPassingScore(ex), 0) / appState.exams.length)
             : 75;
-        avgPassingNoteEl.textContent = `Avg KKM: ${avgKkm}`;
+        avgPassingNoteEl.textContent = `Avg Passing Score: ${avgKkm}`;
     } else {
-        avgPassingNoteEl.textContent = `KKM: ${getExamPassingScore(selectedExam)}`;
+        avgPassingNoteEl.textContent = `Passing Score: ${getExamPassingScore(selectedExam)}`;
     }
 
     if (gradedList.length === 0) {
@@ -2115,22 +2115,22 @@ function downloadParticipantTemplate() {
     const templateData = [
         {
             'No': 1,
-            'Nama Lengkap': 'Fery Eko Putranto, S.T.',
-            'Pangkat / Golongan': 'Letkol',
-            'Jabatan': 'Komandan Satuan Radar 201 Ranai',
-            'NIP / NRP / Nomor Induk Pegawai': '531850',
-            'Satuan Kerja / Unit': 'Satrad 201 Ranai'
+            'Full Name': 'John Anderson',
+            'Military Rank': 'Lt. Col.',
+            'Position': 'Radar Unit Commander',
+            'Personnel ID': '531850',
+            'Unit': 'Radar Unit 201'
         },
         {
             'No': 2,
-            'Nama Lengkap': 'Zulfikar Akbar',
-            'Pangkat / Golongan': 'Prada',
-            'Jabatan': 'Tamtama Muda Operasi',
-            'NIP / NRP / Nomor Induk Pegawai': '3125104030562829',
-            'Satuan Kerja / Unit': 'Satrad 403 Tegal'
+            'Full Name': 'David Miller',
+            'Military Rank': 'Pvt.',
+            'Position': 'Operations Specialist',
+            'Personnel ID': '3125104030562829',
+            'Unit': 'Radar Unit 403'
         }
     ];
-    exportParticipantRowsToWorkbook(templateData, 'EvalRank_Participant_Template.xlsx');
+    exportParticipantRowsToWorkbook(templateData, 'Participant_Import_Template.xlsx');
     showToast('Sample Excel template downloaded.', 'success');
 }
 
@@ -2142,11 +2142,11 @@ function exportParticipantsToExcel() {
     }
     const rows = sorted.map((p, index) => ({
         'No': index + 1,
-        'Nama Lengkap': p.name || '',
-        'Pangkat / Golongan': p.rank || '',
-        'Jabatan': p.position || '',
-        'NIP / NRP / Nomor Induk Pegawai': String(p.nrp || ''),
-        'Satuan Kerja / Unit': p.unit || ''
+        'Full Name': p.name || '',
+        'Military Rank': p.rank || '',
+        'Position': p.position || '',
+        'Personnel ID': String(p.nrp || ''),
+        'Unit': p.unit || ''
     }));
     exportParticipantRowsToWorkbook(rows, 'participants_export.xlsx');
     showToast(`Exported ${rows.length} participants to participants_export.xlsx.`, 'success');
@@ -2290,8 +2290,8 @@ function processExcelFile(file, importModeOverride) {
             let posColIdx = headersLower.findIndex(h => h === 'jabatan' || h === 'position' || h === 'role');
             if (posColIdx === -1) posColIdx = headersLower.findIndex(h => h.includes('jabatan') || h.includes('position'));
 
-            let nrpColIdx = headersLower.findIndex(h => h === 'nip / nrp / nomor induk pegawai' || h === 'nrp' || h === 'nip');
-            if (nrpColIdx === -1) nrpColIdx = headersLower.findIndex(h => h.includes('nrp') || h.includes('nip') || h.includes('nomor induk pegawai') || h === 'id');
+            let nrpColIdx = headersLower.findIndex(h => h === 'nip / nrp / nomor induk pegawai' || h === 'nrp' || h === 'nip' || h === 'personnel id' || h === 'service id' || h === 'employee id');
+            if (nrpColIdx === -1) nrpColIdx = headersLower.findIndex(h => h.includes('nrp') || h.includes('nip') || h.includes('nomor induk pegawai') || h.includes('personnel id') || h.includes('service id') || h === 'id');
 
             let unitColIdx = headersLower.findIndex(h => h === 'satuan kerja / unit' || h === 'satrad / unit' || h === 'satrad' || h === 'unit' || h === 'satuan');
             if (unitColIdx === -1) unitColIdx = headersLower.findIndex(h => h.includes('satuan kerja') || h.includes('satrad') || h.includes('unit') || h === 'instansi');
@@ -2301,7 +2301,7 @@ function processExcelFile(file, importModeOverride) {
             const scoreColIdx = headersLower.findIndex(h => h.startsWith('final score') || h.startsWith('nilai akhir') || h === 'nilai' || h === 'score');
 
             if (nameColIdx === -1) {
-                showToast('Could not detect a "Nama Lengkap" or "Full Name" column in the spreadsheet.', 'error');
+                showToast('Could not detect a "Full Name" column in the spreadsheet.', 'error');
                 return;
             }
 
@@ -2454,7 +2454,7 @@ function processExcelFile(file, importModeOverride) {
             renderAll();
 
             if (mode === 'append' && skippedDuplicates > 0) {
-                showToast(`Merged ${addedCount} new participants (${skippedDuplicates} duplicate NRP entries skipped).`, 'success');
+                showToast(`Merged ${addedCount} new participants (${skippedDuplicates} duplicate IDs skipped).`, 'success');
             } else {
                 showToast(`Imported ${addedCount} participants sorted by military rank.`, 'success');
             }
@@ -2551,10 +2551,10 @@ async function exportOverallResultsToExcel() {
 
     const tableHeader = [
         'Rank #',
-        'NRP',
+        'Personnel ID',
         'Military Rank',
         'Full Name',
-        'Satrad / Unit',
+        'Unit',
         ...appState.exams.map(e => e.title),
         'Exams Graded',
         'Average (0-100)',
@@ -2643,7 +2643,7 @@ async function exportResultsToExcel(targetExamId, silent = false) {
     if (!isDirectMode) {
         wsData.push(['Total Questions', exam.questionCount]);
     }
-    wsData.push(['Passing Score (KKM)', passingScore]);
+    wsData.push(['Passing Score', passingScore]);
     wsData.push(['Total Participants', rankedList.length]);
     wsData.push(['Evaluated Count', gradedList.length]);
     wsData.push(['Passed Count', passedCount]);
@@ -2657,19 +2657,19 @@ async function exportResultsToExcel(targetExamId, silent = false) {
     const tableHeader = isDirectMode
         ? [
             'Rank #',
-            'NRP',
+            'Personnel ID',
             'Military Rank',
             'Full Name',
-            'Satrad / Unit',
+            'Unit',
             'Final Score (0-100)',
             'Status'
         ]
         : [
             'Rank #',
-            'NRP',
+            'Personnel ID',
             'Military Rank',
             'Full Name',
-            'Satrad / Unit',
+            'Unit',
             'Correct Answers',
             'Wrong Answers',
             'Total Questions',
@@ -2938,7 +2938,7 @@ function setupModalListeners() {
         if (!name || !nrp || !rank) return;
         const duplicate = appState.participants.find(p => p.nrp === nrp && p.id !== editId);
         if (duplicate) {
-            showToast(`NRP ${nrp} is already registered.`, 'warning');
+            showToast(`Personnel ID ${nrp} is already registered.`, 'warning');
             return;
         }
 
