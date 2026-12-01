@@ -97,6 +97,20 @@ function usesLocalWorkbookServer() {
         location.port === '8765';
 }
 
+async function authFetch(url, options = {}) {
+    const res = await fetch(url, {
+        credentials: 'same-origin',
+        ...options
+    });
+    if (res.status === 401) {
+        if (typeof window.handleUnauthorized === 'function') {
+            window.handleUnauthorized('Session expired. Please sign in again.');
+        }
+        throw new Error('Authentication required.');
+    }
+    return res;
+}
+
 function createParticipantId(nrp, rowIndex) {
     const normalizedNrp = String(nrp || '').trim();
     return normalizedNrp
@@ -190,7 +204,7 @@ async function loadExamsFromLocalServer(silent = false) {
     if (!usesLocalWorkbookServer() || examFolderSyncInFlight) return;
     examFolderSyncInFlight = true;
     try {
-        const response = await fetch('/api/exams', { cache: 'no-store' });
+        const response = await authFetch('/api/exams', { cache: 'no-store' });
         const result = await response.json();
         if (!response.ok) {
             if (response.status === 404) {
@@ -256,7 +270,7 @@ function queueExamGradesSave(exam) {
         examGradesWriteQueue = examGradesWriteQueue
             .catch(() => undefined)
             .then(async () => {
-                const response = await fetch('/api/exam-grades', {
+                const response = await authFetch('/api/exam-grades', {
                     method: 'PUT',
                     headers: { 'Content-Type': 'application/json' },
                     body: payload
@@ -301,7 +315,7 @@ async function createExamFolder(examPayload) {
         const body = typeof examPayload === 'string'
             ? { folderName }
             : { ...examPayload, folderName };
-        const response = await fetch('/api/exam-folders', {
+        const response = await authFetch('/api/exam-folders', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(body)
@@ -340,7 +354,7 @@ async function renameExamFolder(oldFolderName, updatedExam, examGrades) {
         const body = typeof updatedExam === 'string'
             ? { oldFolderName, newFolderName }
             : { oldFolderName, newFolderName, ...updatedExam, grades: examGrades || {} };
-        const response = await fetch('/api/exam-folders', {
+        const response = await authFetch('/api/exam-folders', {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(body)
@@ -369,7 +383,7 @@ async function deleteExamFolder(folderName) {
     if (!folderName) return;
     if (usesLocalWorkbookServer()) {
         const params = new URLSearchParams({ folderName });
-        const response = await fetch(`/api/exam-folders?${params}`, { method: 'DELETE' });
+        const response = await authFetch(`/api/exam-folders?${params}`, { method: 'DELETE' });
         const result = await response.json();
         if (!response.ok) {
             if (response.status === 404) {
@@ -474,7 +488,7 @@ async function restoreParticipantWorkbook() {
 
 async function seedParticipantsFromStaticWorkbook() {
     try {
-        const res = await fetch('/data_peserta.xlsx', { cache: 'no-store' });
+        const res = await authFetch('/api/protected?resource=data_peserta.xlsx', { cache: 'no-store' });
         if (!res.ok) return;
         const data = new Uint8Array(await res.arrayBuffer());
         applyParticipantWorkbookBytes(data);
@@ -482,7 +496,9 @@ async function seedParticipantsFromStaticWorkbook() {
         saveState();
         renderAll();
     } catch (error) {
-        console.warn('No static data_peserta.xlsx seed loaded:', error);
+        if (error.message !== 'Authentication required.') {
+            console.warn('No static data_peserta.xlsx seed loaded:', error);
+        }
     }
 }
 
@@ -600,7 +616,7 @@ async function loadParticipantWorkbook(handle, persistChanges) {
 }
 
 async function loadParticipantsFromLocalServer() {
-    const response = await fetch('/api/participants', { cache: 'no-store' });
+    const response = await authFetch('/api/participants', { cache: 'no-store' });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || 'Excel server failed to read the workbook.');
     const participants = Array.isArray(result.participants) ? result.participants : null;
@@ -712,7 +728,7 @@ function queueLocalWorkbookSave(snapshot) {
         .catch(() => undefined)
         .then(async () => {
             if (snapshot !== participantWorkbookSnapshot()) return;
-            const response = await fetch('/api/participants', {
+            const response = await authFetch('/api/participants', {
                 method: 'PUT',
                 headers: { 'Content-Type': 'application/json' },
                 body: snapshot
@@ -1195,9 +1211,8 @@ async function ensureViewMounted(tabName) {
     const route = VIEW_ROUTES[tabName] || VIEW_ROUTES.grading;
     let html = viewHtmlCache.get(route.file);
     if (!html) {
-        const res = await fetch(`/${route.file}?partial=1`, {
-            cache: 'no-store',
-            headers: { 'X-EvalRank-Partial': '1' }
+        const res = await authFetch(`/api/protected?resource=${encodeURIComponent(route.file)}`, {
+            cache: 'no-store'
         });
         if (!res.ok) {
             throw new Error(`Failed to load ${route.file} (${res.status}).`);
@@ -1231,8 +1246,24 @@ function closeMobileSidebar() {
 async function switchTab(tabName, options = {}) {
     const resolvedTab = VIEW_ROUTES[tabName] ? tabName : 'grading';
     const requestToken = ++activeRouteToken;
-    currentActiveTab = resolvedTab;
 
+    try {
+        const sessionRes = await authFetch('/api/session', { cache: 'no-store' });
+        const sessionData = await sessionRes.json().catch(() => ({}));
+        if (!sessionData.authenticated) {
+            if (typeof window.handleUnauthorized === 'function') {
+                window.handleUnauthorized('Session expired. Please sign in again.');
+            }
+            return;
+        }
+    } catch (error) {
+        if (error.message === 'Authentication required.') return;
+        showToast(error.message || 'Unable to verify session.', 'error');
+        return;
+    }
+    if (requestToken !== activeRouteToken) return;
+
+    currentActiveTab = resolvedTab;
     updateNavButtonStyles(resolvedTab);
     closeMobileSidebar();
 
@@ -1243,7 +1274,9 @@ async function switchTab(tabName, options = {}) {
     try {
         await ensureViewMounted(resolvedTab);
     } catch (error) {
-        showToast(error.message || 'Unable to load view.', 'error');
+        if (error.message !== 'Authentication required.') {
+            showToast(error.message || 'Unable to load view.', 'error');
+        }
         return;
     }
     if (requestToken !== activeRouteToken) return;
@@ -2720,7 +2753,7 @@ async function exportResultsToExcel(targetExamId, silent = false) {
     if (usesLocalWorkbookServer()) {
         const params = new URLSearchParams({ folderName: examFolderName, fileName: reportFileName });
         try {
-            const response = await fetch(`/api/exam-results?${params}`, {
+            const response = await authFetch(`/api/exam-results?${params}`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' },
                 body: excelBlob
@@ -3179,4 +3212,4 @@ window.addEventListener('hashchange', () => {
     }
 });
 
-window.addEventListener('DOMContentLoaded', initApp);
+window.initApp = initApp;

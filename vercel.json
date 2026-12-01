@@ -1,10 +1,33 @@
 {
+  "framework": null,
+  "outputDirectory": "public",
   "cleanUrls": false,
   "trailingSlash": false,
+  "functions": {
+    "api/router.js": {
+      "includeFiles": "private/**"
+    }
+  },
   "rewrites": [
+    { "source": "/api/:path*", "destination": "/api/router?route=:path*" },
     { "source": "/score", "destination": "/index.html" },
     { "source": "/analisis", "destination": "/index.html" },
     { "source": "/data_peserta", "destination": "/index.html" },
-    { "source": "/peserta", "destination": "/index.html" }
+    { "source": "/peserta", "destination": "/index.html" },
+    { "source": "/score.html", "destination": "/index.html" },
+    { "source": "/analisis.html", "destination": "/index.html" },
+    { "source": "/data_peserta.html", "destination": "/index.html" }
+  ],
+  "headers": [
+    {
+      "source": "/(.*)",
+      "headers": [
+        { "key": "X-Frame-Options", "value": "DENY" },
+        { "key": "X-Content-Type-Options", "value": "nosniff" },
+        { "key": "Referrer-Policy", "value": "no-referrer" },
+        { "key": "Permissions-Policy", "value": "camera=(), microphone=(), geolocation=()" },
+        { "key": "Strict-Transport-Security", "value": "max-age=31536000; includeSubDomains" }
+      ]
+    }
   ]
 }

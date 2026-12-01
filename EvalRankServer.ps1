@@ -4,8 +4,12 @@ Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$workbookPath = Join-Path $root 'data_peserta.xlsx'
+$publicRoot = Join-Path $root 'public'
+$privateRoot = Join-Path $root 'private'
+$workbookPath = Join-Path $privateRoot 'data_peserta.xlsx'
 $examRoot = Join-Path $root 'ujian'
+$envLocalPath = Join-Path $root '.env.local'
+$failedLoginStore = @{}
 $listener = [System.Net.HttpListener]::new()
 $listener.Prefixes.Add('http://127.0.0.1:8765/')
 
@@ -317,18 +321,27 @@ function Write-Participants($participants) {
     }
 }
 
-function Send-Response($context, [int]$status, [string]$contentType, [byte[]]$body) {
+function Send-Response($context, [int]$status, [string]$contentType, [byte[]]$body, [string[]]$cookies = @()) {
     $context.Response.StatusCode = $status
     $context.Response.ContentType = $contentType
     $context.Response.ContentLength64 = $body.Length
-    $context.Response.Headers['Cache-Control'] = 'no-store'
+    $context.Response.Headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, private'
+    $context.Response.Headers['Pragma'] = 'no-cache'
+    $context.Response.Headers['X-Content-Type-Options'] = 'nosniff'
+    $context.Response.Headers['X-Frame-Options'] = 'DENY'
+    $context.Response.Headers['Referrer-Policy'] = 'no-referrer'
+    foreach ($cookie in $cookies) {
+        if ($cookie) {
+            $context.Response.Headers.Add('Set-Cookie', $cookie)
+        }
+    }
     $context.Response.OutputStream.Write($body, 0, $body.Length)
     $context.Response.Close()
 }
 
-function Send-Json($context, [int]$status, $value) {
+function Send-Json($context, [int]$status, $value, [string[]]$cookies = @()) {
     $body = [System.Text.Encoding]::UTF8.GetBytes(($value | ConvertTo-Json -Depth 12 -Compress))
-    Send-Response $context $status 'application/json; charset=utf-8' $body
+    Send-Response $context $status 'application/json; charset=utf-8' $body $cookies
 }
 
 function Get-SafeExamFolderName([string]$raw) {
@@ -499,6 +512,216 @@ function Get-ExamsFromDisk {
     return @{ exams = $exams; grades = $grades }
 }
 
+function Read-DotEnvLocal {
+    $map = @{}
+    if (Test-Path -LiteralPath $envLocalPath -PathType Leaf) {
+        foreach ($line in (Get-Content -LiteralPath $envLocalPath -Encoding UTF8)) {
+            $trimmed = $line.Trim()
+            if (-not $trimmed -or $trimmed.StartsWith('#')) { continue }
+            $eqIdx = $trimmed.IndexOf('=')
+            if ($eqIdx -le 0) { continue }
+            $k = $trimmed.Substring(0, $eqIdx).Trim()
+            $v = $trimmed.Substring($eqIdx + 1).Trim()
+            if (($v.StartsWith('"') -and $v.EndsWith('"')) -or ($v.StartsWith("'") -and $v.EndsWith("'"))) {
+                if ($v.Length -ge 2) { $v = $v.Substring(1, $v.Length - 2) }
+            }
+            $map[$k] = $v
+        }
+    }
+    return $map
+}
+
+function Get-ConfigValue($envFileMap, [string]$key) {
+    $procVal = [Environment]::GetEnvironmentVariable($key)
+    if ($procVal) { return $procVal }
+    if ($envFileMap.ContainsKey($key)) { return $envFileMap[$key] }
+    return ''
+}
+
+function Get-AuthConfig {
+    $defaultUsername = 'admin'
+    $defaultPasswordHash = 'pbkdf2_sha256$100000$RMGYT5te7+ayEb9xmOLCgQ==$E0cPMtQtypJyE5gxMhlJXye6G1U8mrkHJD9eoz94fPo='
+    $defaultSessionSecret = '929e6001b8507717a2573423b77228ee1a60c34e7d929d06415baa3043175d72'
+
+    $envMap = Read-DotEnvLocal
+    $envUsername = (Get-ConfigValue $envMap 'ADMIN_USERNAME').Trim()
+    $envHash = (Get-ConfigValue $envMap 'ADMIN_PASSWORD_HASH').Trim()
+    $envPlain = Get-ConfigValue $envMap 'ADMIN_PASSWORD'
+    $envSecret = (Get-ConfigValue $envMap 'SESSION_SECRET').Trim()
+
+    $username = if ($envUsername) { $envUsername } else { $defaultUsername }
+    $passwordHash = if ($envHash) { $envHash } elseif ($envPlain) { '' } else { $defaultPasswordHash }
+    $plainPassword = $envPlain
+    $sessionSecret = if ($envSecret) { $envSecret } else { $defaultSessionSecret }
+
+    $configured = ($username.Length -gt 0) -and ($sessionSecret.Length -ge 16) -and (($passwordHash.Length -gt 0) -or ($plainPassword.Length -gt 0))
+    return @{
+        username = $username
+        passwordHash = $passwordHash
+        plainPassword = $plainPassword
+        sessionSecret = $sessionSecret
+        configured = $configured
+    }
+}
+
+function Get-Sha256Bytes([string]$text) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        return $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes([string]$text))
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+function Test-ConstantTimeEqual([byte[]]$a, [byte[]]$b) {
+    if ($null -eq $a -or $null -eq $b -or $a.Length -ne $b.Length) { return $false }
+    $diff = 0
+    for ($i = 0; $i -lt $a.Length; $i++) {
+        $diff = $diff -bor ($a[$i] -bxor $b[$i])
+    }
+    return $diff -eq 0
+}
+
+function Test-ConstantTimeStringEqual([string]$a, [string]$b) {
+    return Test-ConstantTimeEqual (Get-Sha256Bytes $a) (Get-Sha256Bytes $b)
+}
+
+function Test-AdminPassword([string]$inputPassword, $config) {
+    if ([string]::IsNullOrEmpty($inputPassword) -or $inputPassword.Length -gt 256) { return $false }
+    if ($config.passwordHash) {
+        $parts = $config.passwordHash.Split('$')
+        if ($parts.Length -eq 4 -and $parts[0] -eq 'pbkdf2_sha256') {
+            $iterations = 0
+            if (-not [int]::TryParse($parts[1], [ref]$iterations) -or $iterations -lt 10000 -or $iterations -gt 1000000) {
+                return $false
+            }
+            try {
+                $salt = [Convert]::FromBase64String($parts[2])
+                $expected = [Convert]::FromBase64String($parts[3])
+            } catch {
+                return $false
+            }
+            if ($salt.Length -lt 8 -or $expected.Length -lt 16) { return $false }
+            $kdf = [System.Security.Cryptography.Rfc2898DeriveBytes]::new($inputPassword, $salt, $iterations, [System.Security.Cryptography.HashAlgorithmName]::SHA256)
+            try {
+                $derived = $kdf.GetBytes($expected.Length)
+                return Test-ConstantTimeEqual $derived $expected
+            } finally {
+                $kdf.Dispose()
+            }
+        }
+        return $false
+    }
+    if ($config.plainPassword) {
+        return Test-ConstantTimeStringEqual $inputPassword $config.plainPassword
+    }
+    return $false
+}
+
+function ConvertTo-Base64Url([byte[]]$bytes) {
+    return [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+}
+
+function ConvertFrom-Base64Url([string]$text) {
+    $padded = $text.Replace('-', '+').Replace('_', '/')
+    switch ($padded.Length % 4) {
+        2 { $padded += '==' }
+        3 { $padded += '=' }
+    }
+    return [Convert]::FromBase64String($padded)
+}
+
+function New-SignedToken($payloadObj, [string]$secret) {
+    $json = $payloadObj | ConvertTo-Json -Compress
+    $payloadB64 = ConvertTo-Base64Url ([System.Text.Encoding]::UTF8.GetBytes($json))
+    $hmac = [System.Security.Cryptography.HMACSHA256]::new([System.Text.Encoding]::UTF8.GetBytes($secret))
+    try {
+        $sigBytes = $hmac.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($payloadB64))
+    } finally {
+        $hmac.Dispose()
+    }
+    return "$payloadB64.$(ConvertTo-Base64Url $sigBytes)"
+}
+
+function Read-SignedToken([string]$token, [string]$secret) {
+    if (-not $token -or -not $secret) { return $null }
+    $firstDot = $token.IndexOf('.')
+    if ($firstDot -le 0 -or $firstDot -ne $token.LastIndexOf('.')) { return $null }
+    $payloadB64 = $token.Substring(0, $firstDot)
+    $sigB64 = $token.Substring($firstDot + 1)
+    if (-not $payloadB64 -or -not $sigB64) { return $null }
+
+    $hmac = [System.Security.Cryptography.HMACSHA256]::new([System.Text.Encoding]::UTF8.GetBytes($secret))
+    try {
+        $expectedSig = $hmac.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($payloadB64))
+    } finally {
+        $hmac.Dispose()
+    }
+    try {
+        $actualSig = ConvertFrom-Base64Url $sigB64
+        if (-not (Test-ConstantTimeEqual $actualSig $expectedSig)) { return $null }
+        $payloadJson = [System.Text.Encoding]::UTF8.GetString((ConvertFrom-Base64Url $payloadB64))
+        $payload = $payloadJson | ConvertFrom-Json
+    } catch {
+        return $null
+    }
+    $nowSec = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    if (-not $payload -or $null -eq $payload.exp -or $nowSec -ge [long]$payload.exp) { return $null }
+    return $payload
+}
+
+function Parse-RequestCookies($request) {
+    $map = @{}
+    $header = $request.Headers['Cookie']
+    if (-not $header) { return $map }
+    foreach ($pair in $header.Split(';')) {
+        $idx = $pair.IndexOf('=')
+        if ($idx -le 0) { continue }
+        $name = $pair.Substring(0, $idx).Trim()
+        $val = $pair.Substring($idx + 1).Trim()
+        if ($name) { $map[$name] = [uri]::UnescapeDataString($val) }
+    }
+    return $map
+}
+
+function Format-AuthCookie([string]$name, [string]$value, [int]$maxAgeSec) {
+    $escaped = [uri]::EscapeDataString($value)
+    return "$name=$escaped; Path=/; HttpOnly; SameSite=Strict; Max-Age=$([math]::Max(0, $maxAgeSec))"
+}
+
+function Test-OriginMatchesHost($request) {
+    $hostHeader = $request.Headers['Host']
+    if (-not $hostHeader) { return $false }
+    $origin = $request.Headers['Origin']
+    if ($origin) {
+        try { return ([uri]$origin).Authority.Equals($hostHeader, [System.StringComparison]::OrdinalIgnoreCase) } catch { return $false }
+    }
+    $referer = $request.Headers['Referer']
+    if ($referer) {
+        try { return ([uri]$referer).Authority.Equals($hostHeader, [System.StringComparison]::OrdinalIgnoreCase) } catch { return $false }
+    }
+    return $true
+}
+
+function Get-AuthenticatedAdmin($context, $config) {
+    if (-not $config.configured) { return $null }
+    $cookies = Parse-RequestCookies $context.Request
+    if (-not $cookies.ContainsKey('evalrank_session')) { return $null }
+    $payload = Read-SignedToken $cookies['evalrank_session'] $config.sessionSecret
+    if (-not $payload -or $payload.r -ne 'admin') { return $null }
+    if (-not (Test-ConstantTimeStringEqual ([string]$payload.u) $config.username)) { return $null }
+    return @{ username = $config.username; role = 'admin' }
+}
+
+$protectedResourceMap = @{
+    'shell' = @{ file = 'workspace.html'; type = 'text/html; charset=utf-8' }
+    'score.html' = @{ file = 'score.html'; type = 'text/html; charset=utf-8' }
+    'analisis.html' = @{ file = 'analisis.html'; type = 'text/html; charset=utf-8' }
+    'data_peserta.html' = @{ file = 'data_peserta.html'; type = 'text/html; charset=utf-8' }
+    'app.js' = @{ file = 'app.js'; type = 'application/javascript; charset=utf-8' }
+    'data_peserta.xlsx' = @{ file = 'data_peserta.xlsx'; type = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }
+}
+
 try {
     $listener.Start()
     Write-Host "EvalRank is running at http://127.0.0.1:8765/"
@@ -507,113 +730,203 @@ try {
         $context = $listener.GetContext()
         try {
             $path = $context.Request.Url.AbsolutePath
-            if ($context.Request.HttpMethod -eq 'GET' -and $path -eq '/api/health') {
-                Send-Json $context 200 @{ ok = $true; version = 5 }
-            } elseif ($context.Request.HttpMethod -eq 'GET' -and $path -eq '/api/exams') {
-                $examData = Get-ExamsFromDisk
-                Send-Json $context 200 $examData
-            } elseif ($context.Request.HttpMethod -eq 'GET' -and $path -eq '/api/participants') {
-                $workbook = Get-WorkbookContext
-                Send-Json $context 200 @{ participants = @($workbook.participants) }
-            } elseif ($context.Request.HttpMethod -eq 'PUT' -and $path -eq '/api/participants') {
+            $method = $context.Request.HttpMethod.ToUpperInvariant()
+            $authConfig = Get-AuthConfig
+
+            if ($method -eq 'GET' -and $path -eq '/api/health') {
+                Send-Json $context 200 @{ ok = $true; version = 6 }
+            } elseif ($method -eq 'GET' -and $path -eq '/api/session') {
+                $user = Get-AuthenticatedAdmin $context $authConfig
+                Send-Json $context 200 @{
+                    authenticated = ($null -ne $user)
+                    configured = $authConfig.configured
+                    user = $user
+                }
+            } elseif ($method -eq 'POST' -and $path -eq '/api/login') {
+                if (-not $authConfig.configured) {
+                    Send-Json $context 503 @{ error = 'Server authentication is not configured. Run Set-AdminAuth.ps1 or configure .env.local.' }
+                    continue
+                }
+                if (-not (Test-OriginMatchesHost $context.Request)) {
+                    Send-Json $context 403 @{ error = 'Forbidden cross-origin request.' }
+                    continue
+                }
+
+                $ip = if ($context.Request.RemoteEndPoint) { $context.Request.RemoteEndPoint.Address.ToString() } else { 'local' }
+                $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+                if ($failedLoginStore.ContainsKey($ip)) {
+                    $rec = $failedLoginStore[$ip]
+                    if ($rec.lockUntil -gt $nowMs) {
+                        $retrySec = [math]::Max(1, [math]::Ceiling(($rec.lockUntil - $nowMs) / 1000))
+                        $context.Response.Headers['Retry-After'] = [string]$retrySec
+                        Send-Json $context 429 @{ error = "Too many failed login attempts. Try again in $([math]::Ceiling($retrySec / 60)) minute(s)." }
+                        continue
+                    }
+                    if (($nowMs - $rec.firstFailAt) -gt 900000) {
+                        $failedLoginStore.Remove($ip)
+                    }
+                }
+
                 $reader = [System.IO.StreamReader]::new($context.Request.InputStream, $context.Request.ContentEncoding)
-                try { $participants = ConvertFrom-Json -InputObject $reader.ReadToEnd() } finally { $reader.Dispose() }
-                if ($participants -isnot [System.Array]) { throw 'Participant data must be a JSON array.' }
-                Write-Participants $participants
-                Send-Json $context 200 @{ saved = $true; count = $participants.Count }
-            } elseif ($context.Request.HttpMethod -eq 'POST' -and $path -eq '/api/exam-folders') {
-                $reader = [System.IO.StreamReader]::new($context.Request.InputStream, $context.Request.ContentEncoding)
-                try { $payload = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
-                $safeName = Get-SafeExamFolderName ([string]$payload.folderName)
-                if (-not $safeName) { $safeName = 'Exam' }
-                $info = Get-ExamDirectoryInfo $safeName
-                if (-not (Test-Path -LiteralPath $examRoot)) { [void](New-Item -ItemType Directory -Path $examRoot) }
-                [void](New-Item -ItemType Directory -Path $info.Path -Force)
-                $metaObj = Build-ExamMetaObject $payload $info.Name @{}
-                Write-ExamMetaFile $info.Path $metaObj
-                Send-Json $context 200 @{ folderName = $info.Name; id = $metaObj.id }
-            } elseif ($context.Request.HttpMethod -eq 'PUT' -and $path -eq '/api/exam-folders') {
-                $reader = [System.IO.StreamReader]::new($context.Request.InputStream, $context.Request.ContentEncoding)
-                try { $payload = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
-                $oldInfo = Get-ExamDirectoryInfo ([string]$payload.oldFolderName)
-                $newInfo = Get-ExamDirectoryInfo ([string]$payload.newFolderName)
-                if (-not (Test-Path -LiteralPath $examRoot)) { [void](New-Item -ItemType Directory -Path $examRoot) }
-                if ($oldInfo.Path -ne $newInfo.Path) {
-                    if (Test-Path -LiteralPath $oldInfo.Path -PathType Container) {
-                        if (Test-Path -LiteralPath $newInfo.Path -PathType Container) {
-                            throw "Exam folder '$($newInfo.Name)' already exists."
-                        }
-                        [System.IO.Directory]::Move($oldInfo.Path, $newInfo.Path)
+                try { $rawBody = $reader.ReadToEnd() } finally { $reader.Dispose() }
+                if ($rawBody.Length -gt 8192) {
+                    Send-Json $context 413 @{ error = 'Request payload too large.' }
+                    continue
+                }
+                $payload = $rawBody | ConvertFrom-Json
+                $inputUser = ([string]$payload.username).Trim()
+                $inputPass = [string]$payload.password
+
+                $okUser = Test-ConstantTimeStringEqual $inputUser $authConfig.username
+                $okPass = Test-AdminPassword $inputPass $authConfig
+                if (-not $okUser -or -not $okPass) {
+                    $prev = if ($failedLoginStore.ContainsKey($ip)) { $failedLoginStore[$ip] } else { @{ fails = 0; firstFailAt = $nowMs; lockUntil = 0 } }
+                    $nextFails = $prev.fails + 1
+                    $nextLock = if ($nextFails -ge 5) { $nowMs + 900000 } else { 0 }
+                    $failedLoginStore[$ip] = @{ fails = $nextFails; firstFailAt = $prev.firstFailAt; lockUntil = $nextLock }
+                    Start-Sleep -Milliseconds 300
+                    $remaining = [math]::Max(0, 5 - $nextFails)
+                    $msg = if ($nextLock -gt 0) {
+                        'Too many failed attempts. Login temporarily locked for 15 minutes.'
                     } else {
+                        "Invalid username or password.$(if ($remaining -gt 0) { " ($remaining attempt(s) left)" } else { '' })"
+                    }
+                    Send-Json $context $(if ($nextLock -gt 0) { 429 } else { 401 }) @{ error = $msg }
+                    continue
+                }
+
+                if ($failedLoginStore.ContainsKey($ip)) { $failedLoginStore.Remove($ip) }
+                $nowSec = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+                $token = New-SignedToken @{
+                    u = $authConfig.username
+                    r = 'admin'
+                    iat = $nowSec
+                    exp = $nowSec + 28800
+                    jti = [guid]::NewGuid().ToString('N')
+                } $authConfig.sessionSecret
+                $cookieHeader = Format-AuthCookie 'evalrank_session' $token 28800
+                Send-Json $context 200 @{ authenticated = $true; user = @{ username = $authConfig.username; role = 'admin' } } @($cookieHeader)
+            } elseif ($method -eq 'POST' -and $path -eq '/api/logout') {
+                if (-not (Test-OriginMatchesHost $context.Request)) {
+                    Send-Json $context 403 @{ error = 'Forbidden cross-origin request.' }
+                    continue
+                }
+                Send-Json $context 200 @{ ok = $true } @((Format-AuthCookie 'evalrank_session' '' 0))
+            } elseif ($path.StartsWith('/api/')) {
+                $authUser = Get-AuthenticatedAdmin $context $authConfig
+                if (-not $authUser) {
+                    Send-Json $context 401 @{ error = 'Authentication required.' }
+                    continue
+                }
+                if ($method -eq 'GET' -and $path -eq '/api/protected') {
+                    $resourceKey = [string]$context.Request.QueryString['resource']
+                    if (-not $protectedResourceMap.ContainsKey($resourceKey)) {
+                        Send-Json $context 404 @{ error = 'Resource not found.' }
+                        continue
+                    }
+                    $entry = $protectedResourceMap[$resourceKey]
+                    $targetPath = [System.IO.Path]::GetFullPath((Join-Path $privateRoot $entry.file))
+                    $privateFull = [System.IO.Path]::GetFullPath($privateRoot).TrimEnd('\', '/') + '\'
+                    if (-not $targetPath.StartsWith($privateFull, [System.StringComparison]::OrdinalIgnoreCase) -or -not (Test-Path -LiteralPath $targetPath -PathType Leaf)) {
+                        Send-Json $context 404 @{ error = 'Resource missing.' }
+                        continue
+                    }
+                    $bytes = [System.IO.File]::ReadAllBytes($targetPath)
+                    Send-Response $context 200 $entry.type $bytes
+                } elseif ($method -eq 'GET' -and $path -eq '/api/exams') {
+                    $examData = Get-ExamsFromDisk
+                    Send-Json $context 200 $examData
+                } elseif ($method -eq 'GET' -and $path -eq '/api/participants') {
+                    $workbook = Get-WorkbookContext
+                    Send-Json $context 200 @{ participants = @($workbook.participants) }
+                } elseif ($method -eq 'PUT' -and $path -eq '/api/participants') {
+                    $reader = [System.IO.StreamReader]::new($context.Request.InputStream, $context.Request.ContentEncoding)
+                    try { $participants = ConvertFrom-Json -InputObject $reader.ReadToEnd() } finally { $reader.Dispose() }
+                    if ($participants -isnot [System.Array]) { throw 'Participant data must be a JSON array.' }
+                    Write-Participants $participants
+                    Send-Json $context 200 @{ saved = $true; count = $participants.Count }
+                } elseif ($method -eq 'POST' -and $path -eq '/api/exam-folders') {
+                    $reader = [System.IO.StreamReader]::new($context.Request.InputStream, $context.Request.ContentEncoding)
+                    try { $payload = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
+                    $safeName = Get-SafeExamFolderName ([string]$payload.folderName)
+                    if (-not $safeName) { $safeName = 'Exam' }
+                    $info = Get-ExamDirectoryInfo $safeName
+                    if (-not (Test-Path -LiteralPath $examRoot)) { [void](New-Item -ItemType Directory -Path $examRoot) }
+                    [void](New-Item -ItemType Directory -Path $info.Path -Force)
+                    $metaObj = Build-ExamMetaObject $payload $info.Name @{}
+                    Write-ExamMetaFile $info.Path $metaObj
+                    Send-Json $context 200 @{ folderName = $info.Name; id = $metaObj.id }
+                } elseif ($method -eq 'PUT' -and $path -eq '/api/exam-folders') {
+                    $reader = [System.IO.StreamReader]::new($context.Request.InputStream, $context.Request.ContentEncoding)
+                    try { $payload = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
+                    $oldInfo = Get-ExamDirectoryInfo ([string]$payload.oldFolderName)
+                    $newInfo = Get-ExamDirectoryInfo ([string]$payload.newFolderName)
+                    if (-not (Test-Path -LiteralPath $examRoot)) { [void](New-Item -ItemType Directory -Path $examRoot) }
+                    if ($oldInfo.Path -ne $newInfo.Path) {
+                        if (Test-Path -LiteralPath $oldInfo.Path -PathType Container) {
+                            if (Test-Path -LiteralPath $newInfo.Path -PathType Container) {
+                                throw "Exam folder '$($newInfo.Name)' already exists."
+                            }
+                            [System.IO.Directory]::Move($oldInfo.Path, $newInfo.Path)
+                        } else {
+                            [void](New-Item -ItemType Directory -Path $newInfo.Path -Force)
+                        }
+                        $oldReportName = 'hasil_ujian_' + ($oldInfo.Name -replace '\s+', '_') + '.xlsx'
+                        $newReportName = 'hasil_ujian_' + ($newInfo.Name -replace '\s+', '_') + '.xlsx'
+                        $oldReportPath = Join-Path $newInfo.Path $oldReportName
+                        $newReportPath = Join-Path $newInfo.Path $newReportName
+                        if (($oldReportName -ne $newReportName) -and (Test-Path -LiteralPath $oldReportPath -PathType Leaf)) {
+                            if (Test-Path -LiteralPath $newReportPath -PathType Leaf) {
+                                Remove-Item -LiteralPath $newReportPath -Force
+                            }
+                            [System.IO.File]::Move($oldReportPath, $newReportPath)
+                        }
+                    } elseif (-not (Test-Path -LiteralPath $newInfo.Path -PathType Container)) {
                         [void](New-Item -ItemType Directory -Path $newInfo.Path -Force)
                     }
-                    $oldReportName = 'hasil_ujian_' + ($oldInfo.Name -replace '\s+', '_') + '.xlsx'
-                    $newReportName = 'hasil_ujian_' + ($newInfo.Name -replace '\s+', '_') + '.xlsx'
-                    $oldReportPath = Join-Path $newInfo.Path $oldReportName
-                    $newReportPath = Join-Path $newInfo.Path $newReportName
-                    if (($oldReportName -ne $newReportName) -and (Test-Path -LiteralPath $oldReportPath -PathType Leaf)) {
-                        if (Test-Path -LiteralPath $newReportPath -PathType Leaf) {
-                            Remove-Item -LiteralPath $newReportPath -Force
-                        }
-                        [System.IO.File]::Move($oldReportPath, $newReportPath)
+                    if ($payload.title) {
+                        $metaObj = Build-ExamMetaObject $payload $newInfo.Name $payload.grades
+                        Write-ExamMetaFile $newInfo.Path $metaObj
                     }
-                } elseif (-not (Test-Path -LiteralPath $newInfo.Path -PathType Container)) {
-                    [void](New-Item -ItemType Directory -Path $newInfo.Path -Force)
-                }
-                if ($payload.title) {
-                    $metaObj = Build-ExamMetaObject $payload $newInfo.Name $payload.grades
-                    Write-ExamMetaFile $newInfo.Path $metaObj
-                }
-                $hasReport = @(Get-ChildItem -LiteralPath $newInfo.Path -Filter 'hasil_ujian_*.xlsx' -File -ErrorAction SilentlyContinue).Count -gt 0
-                Send-Json $context 200 @{ folderName = $newInfo.Name; hasReport = $hasReport }
-            } elseif ($context.Request.HttpMethod -eq 'PUT' -and $path -eq '/api/exam-grades') {
-                $reader = [System.IO.StreamReader]::new($context.Request.InputStream, $context.Request.ContentEncoding)
-                try { $payload = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
-                $info = Get-ExamDirectoryInfo ([string]$payload.folderName)
-                if (-not (Test-Path -LiteralPath $info.Path -PathType Container)) {
-                    [void](New-Item -ItemType Directory -Path $info.Path -Force)
-                }
-                $metaObj = Build-ExamMetaObject $payload.exam $info.Name $payload.grades
-                Write-ExamMetaFile $info.Path $metaObj
-                Send-Json $context 200 @{ saved = $true }
-            } elseif ($context.Request.HttpMethod -eq 'DELETE' -and $path -eq '/api/exam-folders') {
-                $info = Get-ExamDirectoryInfo ([string]$context.Request.QueryString['folderName'])
-                if (Test-Path -LiteralPath $info.Path -PathType Container) {
-                    Remove-Item -LiteralPath $info.Path -Recurse -Force
-                }
-                Send-Json $context 200 @{ deleted = $true; folderName = $info.Name }
-            } elseif ($context.Request.HttpMethod -eq 'POST' -and $path -eq '/api/exam-results') {
-                $info = Get-ExamDirectoryInfo ([string]$context.Request.QueryString['folderName'])
-                $safeFileName = [System.IO.Path]::GetFileName([string]$context.Request.QueryString['fileName'])
-                if ($safeFileName -notmatch '^hasil_ujian_[^<>:"/\\|?*\x00-\x1F]+\.xlsx$') {
-                    throw 'Invalid Excel report filename.'
-                }
-                if (-not (Test-Path -LiteralPath $info.Path -PathType Container)) {
-                    [void](New-Item -ItemType Directory -Path $info.Path -Force)
-                }
-                $reportPath = Join-Path $info.Path $safeFileName
-                $reportStream = [System.IO.File]::Open($reportPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
-                try { $context.Request.InputStream.CopyTo($reportStream) } finally { $reportStream.Dispose() }
-                Send-Json $context 200 @{ saved = $true; fileName = $safeFileName; folderName = $info.Name }
-            } elseif ($context.Request.HttpMethod -eq 'GET' -and $path -eq '/app.js') {
-                $js = [System.IO.File]::ReadAllBytes((Join-Path $root 'app.js'))
-                Send-Response $context 200 'application/javascript; charset=utf-8' $js
-            } elseif ($context.Request.HttpMethod -eq 'GET' -and $path -in @('/score.html', '/analisis.html', '/data_peserta.html', '/data%20perseta.html', '/data perseta.html')) {
-                $isPartial = ($context.Request.QueryString['partial'] -eq '1') -or ($context.Request.Headers['X-EvalRank-Partial'] -eq '1')
-                if ($isPartial) {
-                    $partialName = switch ($path) {
-                        '/score.html' { 'score.html' }
-                        '/analisis.html' { 'analisis.html' }
-                        default { 'data_peserta.html' }
+                    $hasReport = @(Get-ChildItem -LiteralPath $newInfo.Path -Filter 'hasil_ujian_*.xlsx' -File -ErrorAction SilentlyContinue).Count -gt 0
+                    Send-Json $context 200 @{ folderName = $newInfo.Name; hasReport = $hasReport }
+                } elseif ($method -eq 'PUT' -and $path -eq '/api/exam-grades') {
+                    $reader = [System.IO.StreamReader]::new($context.Request.InputStream, $context.Request.ContentEncoding)
+                    try { $payload = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
+                    $info = Get-ExamDirectoryInfo ([string]$payload.folderName)
+                    if (-not (Test-Path -LiteralPath $info.Path -PathType Container)) {
+                        [void](New-Item -ItemType Directory -Path $info.Path -Force)
                     }
-                    $html = [System.IO.File]::ReadAllBytes((Join-Path $root $partialName))
-                    Send-Response $context 200 'text/html; charset=utf-8' $html
+                    $metaObj = Build-ExamMetaObject $payload.exam $info.Name $payload.grades
+                    Write-ExamMetaFile $info.Path $metaObj
+                    Send-Json $context 200 @{ saved = $true }
+                } elseif ($method -eq 'DELETE' -and $path -eq '/api/exam-folders') {
+                    $info = Get-ExamDirectoryInfo ([string]$context.Request.QueryString['folderName'])
+                    if (Test-Path -LiteralPath $info.Path -PathType Container) {
+                        Remove-Item -LiteralPath $info.Path -Recurse -Force
+                    }
+                    Send-Json $context 200 @{ deleted = $true; folderName = $info.Name }
+                } elseif ($method -eq 'POST' -and $path -eq '/api/exam-results') {
+                    $info = Get-ExamDirectoryInfo ([string]$context.Request.QueryString['folderName'])
+                    $safeFileName = [System.IO.Path]::GetFileName([string]$context.Request.QueryString['fileName'])
+                    if ($safeFileName -notmatch '^hasil_ujian_[^<>:"/\\|?*\x00-\x1F]+\.xlsx$') {
+                        throw 'Invalid Excel report filename.'
+                    }
+                    if (-not (Test-Path -LiteralPath $info.Path -PathType Container)) {
+                        [void](New-Item -ItemType Directory -Path $info.Path -Force)
+                    }
+                    $reportPath = Join-Path $info.Path $safeFileName
+                    $reportStream = [System.IO.File]::Open($reportPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+                    try { $context.Request.InputStream.CopyTo($reportStream) } finally { $reportStream.Dispose() }
+                    Send-Json $context 200 @{ saved = $true; fileName = $safeFileName; folderName = $info.Name }
                 } else {
-                    $html = [System.IO.File]::ReadAllBytes((Join-Path $root 'index.html'))
-                    Send-Response $context 200 'text/html; charset=utf-8' $html
+                    Send-Json $context 404 @{ error = 'Endpoint not found.' }
                 }
-            } elseif ($context.Request.HttpMethod -eq 'GET' -and $path -in @('/', '/index.html', '/score', '/analisis', '/data_peserta', '/peserta', '/exam_grading_ranking_system.html')) {
-                $html = [System.IO.File]::ReadAllBytes((Join-Path $root 'index.html'))
+            } elseif ($method -eq 'GET' -and $path -eq '/auth-client.js') {
+                $js = [System.IO.File]::ReadAllBytes((Join-Path $publicRoot 'auth-client.js'))
+                Send-Response $context 200 'application/javascript; charset=utf-8' $js
+            } elseif ($method -eq 'GET' -and $path -in @('/', '/index.html', '/score', '/analisis', '/data_peserta', '/peserta', '/score.html', '/analisis.html', '/data_peserta.html', '/data%20perseta.html', '/data perseta.html')) {
+                $html = [System.IO.File]::ReadAllBytes((Join-Path $publicRoot 'index.html'))
                 Send-Response $context 200 'text/html; charset=utf-8' $html
             } else {
                 Send-Json $context 404 @{ error = 'Not found.' }

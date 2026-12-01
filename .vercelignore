@@ -1,3 +1,7 @@
 EvalRankServer.ps1
 Buka EvalRank.bat
+Set-AdminAuth.ps1
 ujian/
+.env.local
+.env*.local
+.env.example
