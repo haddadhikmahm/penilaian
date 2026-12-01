@@ -1,0 +1,88 @@
+<section id="panel-grading" class="space-y-5">
+    <!-- Top KPI Strip (4 Compact Enterprise Cards) -->
+    <div class="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+        <div class="bg-white p-4 rounded-xl border border-slate-200 shadow-enterprise">
+            <div class="flex items-center justify-between text-slate-500 mb-1.5">
+                <span class="text-[11px] font-semibold uppercase tracking-wider">Total Participants</span>
+                <i data-lucide="users" class="w-4 h-4 text-slate-400"></i>
+            </div>
+            <div id="kpiGradingTotal" class="text-2xl font-extrabold font-mono tabular-nums text-slate-900">0</div>
+            <div class="text-[11px] text-slate-500 mt-0.5">Sorted by military rank</div>
+        </div>
+
+        <div class="bg-white p-4 rounded-xl border border-slate-200 shadow-enterprise">
+            <div class="flex items-center justify-between text-slate-500 mb-1.5">
+                <span class="text-[11px] font-semibold uppercase tracking-wider">Evaluated Count</span>
+                <i data-lucide="check-circle-2" class="w-4 h-4 text-emerald-500"></i>
+            </div>
+            <div id="kpiGradingGraded" class="text-2xl font-extrabold font-mono tabular-nums text-emerald-600">0</div>
+            <div id="kpiGradingGradedPct" class="text-[11px] text-slate-500 mt-0.5">0% completed</div>
+        </div>
+
+        <div class="bg-white p-4 rounded-xl border border-slate-200 shadow-enterprise">
+            <div class="flex items-center justify-between text-slate-500 mb-1.5">
+                <span class="text-[11px] font-semibold uppercase tracking-wider">Pending Count</span>
+                <i data-lucide="clock" class="w-4 h-4 text-amber-500"></i>
+            </div>
+            <div id="kpiGradingPending" class="text-2xl font-extrabold font-mono tabular-nums text-slate-900">0</div>
+            <div class="text-[11px] text-slate-500 mt-0.5">Awaiting score entry</div>
+        </div>
+
+        <div class="bg-white p-4 rounded-xl border border-slate-200 shadow-enterprise">
+            <div class="flex items-center justify-between text-slate-500 mb-1.5">
+                <span class="text-[11px] font-semibold uppercase tracking-wider">Current Mean Score</span>
+                <i data-lucide="bar-chart-2" class="w-4 h-4 text-brand-500"></i>
+            </div>
+            <div id="kpiGradingMean" class="text-2xl font-extrabold font-mono tabular-nums text-brand-600">0.00</div>
+            <div class="text-[11px] text-slate-500 mt-0.5">100-point scale</div>
+        </div>
+    </div>
+
+    <!-- Filter & Search Toolbar -->
+    <div class="bg-white p-3.5 rounded-xl border border-slate-200 shadow-enterprise flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div class="relative flex-1 max-w-md">
+            <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2"></i>
+            <input type="text" id="gradingSearchInput" oninput="renderGradingTable()" placeholder="Search by Name, NRP, Rank, Position, or Satrad..."
+                class="w-full pl-9 pr-3.5 py-2 rounded-lg border border-slate-200 bg-slate-50/60 focus:bg-white text-xs sm:text-sm focus:outline-none focus:border-brand-600 focus:ring-2 focus:ring-brand-600/15 transition">
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+            <select id="gradingSatradFilter" onchange="renderGradingTable()"
+                class="px-3 py-2 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 bg-white hover:border-slate-300 focus:outline-none focus:border-brand-600 max-w-[240px] cursor-pointer">
+                <option value="all">All Units / Satrad</option>
+            </select>
+            <select id="gradingStatusFilter" onchange="renderGradingTable()"
+                class="px-3 py-2 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 bg-white hover:border-slate-300 focus:outline-none focus:border-brand-600 cursor-pointer">
+                <option value="all">Status: All</option>
+                <option value="graded">Graded</option>
+                <option value="passed">Passed</option>
+                <option value="failed">Failed</option>
+                <option value="ungraded">Pending</option>
+            </select>
+        </div>
+    </div>
+
+    <!-- Score Entry Enterprise Data Table -->
+    <div class="bg-white rounded-xl border border-slate-200 shadow-enterprise overflow-hidden">
+        <div class="overflow-x-auto">
+            <table class="w-full text-left border-collapse" id="gradingTable">
+                <thead id="gradingTableHead" class="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-500 uppercase tracking-wider">
+                    <!-- Rendered dynamically -->
+                </thead>
+                <tbody id="gradingTableBody" class="divide-y divide-slate-100 text-sm">
+                    <!-- Rendered dynamically -->
+                </tbody>
+            </table>
+        </div>
+        <div id="gradingEmptyState" class="hidden py-14 px-4 text-center">
+            <div class="w-11 h-11 rounded-xl bg-slate-100 text-slate-400 flex items-center justify-center mx-auto mb-3 border border-slate-200">
+                <i data-lucide="users" class="w-5 h-5"></i>
+            </div>
+            <h3 class="text-sm font-bold text-slate-900">No Participants Registered</h3>
+            <p class="text-xs text-slate-500 max-w-sm mx-auto mt-1 mb-4">Import your participant spreadsheet (.xlsx) or add participants manually to begin scoring.</p>
+            <button onclick="switchTab('participants')" class="px-4 py-2 rounded-lg bg-brand-600 text-white text-xs font-semibold hover:bg-brand-700 transition cursor-pointer">
+                Open Participant Database
+            </button>
+        </div>
+    </div>
+</section>

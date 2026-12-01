@@ -1,0 +1,10 @@
+{
+  "cleanUrls": false,
+  "trailingSlash": false,
+  "rewrites": [
+    { "source": "/score", "destination": "/index.html" },
+    { "source": "/analisis", "destination": "/index.html" },
+    { "source": "/data_peserta", "destination": "/index.html" },
+    { "source": "/peserta", "destination": "/index.html" }
+  ]
+}
