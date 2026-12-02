@@ -15,6 +15,9 @@
                 <button onclick="exportParticipantsToExcel()" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold transition cursor-pointer shadow-2xs shrink-0">
                     <i data-lucide="file-down" class="w-3.5 h-3.5 text-emerald-600"></i> Export
                 </button>
+                <button id="downloadLiveWorkbookBtn" onclick="downloadLiveParticipantWorkbook()" title="Download live data_peserta.xlsx from server" class="hidden inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold transition cursor-pointer shadow-2xs shrink-0">
+                    <i data-lucide="file-spreadsheet" class="w-3.5 h-3.5 text-brand-600"></i> Master .xlsx
+                </button>
                 <button onclick="openParticipantModal()" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-brand-600 hover:bg-brand-700 text-white text-xs font-semibold transition cursor-pointer shadow-2xs shrink-0">
                     <i data-lucide="user-plus" class="w-3.5 h-3.5"></i> Add Participant
                 </button>

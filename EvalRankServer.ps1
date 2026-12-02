@@ -10,8 +10,84 @@ $workbookPath = Join-Path $privateRoot 'data_peserta.xlsx'
 $examRoot = Join-Path $root 'ujian'
 $envLocalPath = Join-Path $root '.env.local'
 $failedLoginStore = @{}
-$listener = [System.Net.HttpListener]::new()
-$listener.Prefixes.Add('http://127.0.0.1:8765/')
+$script:participantsRevision = 1
+$script:lastWorkbookSig = ''
+
+function Get-LanUrls([int]$port = 8765) {
+    $urls = @()
+    try {
+        $ifaces = [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()
+        foreach ($iface in $ifaces) {
+            if ($iface.OperationalStatus -ne [System.Net.NetworkInformation.OperationalStatus]::Up) { continue }
+            if ($iface.NetworkInterfaceType -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Loopback) { continue }
+            $props = $iface.GetIPProperties()
+            foreach ($uni in $props.UnicastAddresses) {
+                if ($uni.Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+                    $ipStr = $uni.Address.ToString()
+                    if ($ipStr -ne '127.0.0.1' -and -not $ipStr.StartsWith('169.254.')) {
+                        $urls += "http://${ipStr}:${port}"
+                    }
+                }
+            }
+        }
+    } catch {}
+    return @($urls | Select-Object -Unique)
+}
+
+function Get-WorkbookStatSig {
+    if (-not (Test-Path -LiteralPath $workbookPath -PathType Leaf)) { return 'missing' }
+    $fi = Get-Item -LiteralPath $workbookPath
+    return "$($fi.LastWriteTimeUtc.Ticks):$($fi.Length)"
+}
+
+function Sync-ParticipantsRevisionFromDisk {
+    $sig = Get-WorkbookStatSig
+    if (-not $script:lastWorkbookSig) {
+        $script:lastWorkbookSig = $sig
+    } elseif ($sig -ne $script:lastWorkbookSig) {
+        $script:lastWorkbookSig = $sig
+        $script:participantsRevision++
+    }
+    return @{ sig = $sig; participantsRevision = $script:participantsRevision }
+}
+
+function Get-DiskSyncEtag {
+    $revInfo = Sync-ParticipantsRevisionFromDisk
+    $parts = @("wb:$($revInfo.sig)", "pRev:$($revInfo.participantsRevision)")
+    if (Test-Path -LiteralPath $examRoot -PathType Container) {
+        $dirs = Get-ChildItem -LiteralPath $examRoot -Directory | Sort-Object Name
+        foreach ($dir in $dirs) {
+            $metaPath = Join-Path $dir.FullName 'exam.json'
+            if (Test-Path -LiteralPath $metaPath -PathType Leaf) {
+                $fi = Get-Item -LiteralPath $metaPath
+                $parts += "ex:$($dir.Name):$($fi.LastWriteTimeUtc.Ticks):$($fi.Length)"
+            } else {
+                $parts += "exdir:$($dir.Name)"
+            }
+        }
+    }
+    $bytes = Get-Sha256Bytes ($parts -join '|')
+    $hex = -join ($bytes[0..7] | ForEach-Object { $_.ToString('x2') })
+    return "`"local_$hex`""
+}
+
+function Start-EvalRankListener {
+    $lanListener = [System.Net.HttpListener]::new()
+    $lanListener.Prefixes.Add('http://+:8765/')
+    try {
+        $lanListener.Start()
+        return @{ Listener = $lanListener; LanEnabled = $true }
+    } catch {
+        try { $lanListener.Close() } catch {}
+        $localListener = [System.Net.HttpListener]::new()
+        $localListener.Prefixes.Add('http://127.0.0.1:8765/')
+        $localListener.Start()
+        return @{ Listener = $localListener; LanEnabled = $false }
+    }
+}
+
+$listener = $null
+$lanEnabled = $false
 
 function Read-ZipEntryText($archive, [string]$name) {
     $entry = $archive.GetEntry($name)
@@ -725,8 +801,20 @@ $protectedResourceMap = @{
 }
 
 try {
-    $listener.Start()
-    Write-Host "EvalRank is running at http://127.0.0.1:8765/"
+    $listenerInfo = Start-EvalRankListener
+    $listener = $listenerInfo.Listener
+    $lanEnabled = $listenerInfo.LanEnabled
+    $lanUrls = if ($lanEnabled) { Get-LanUrls 8765 } else { @() }
+
+    Write-Host "EvalRank Local Server (v7) is running at http://127.0.0.1:8765/"
+    if ($lanEnabled -and $lanUrls.Count -gt 0) {
+        foreach ($u in $lanUrls) {
+            Write-Host "LAN access URL: $u/"
+        }
+    } elseif (-not $lanEnabled) {
+        Write-Host "[Info] LAN wildcard bind (http://+:8765/) requires URL ACL or Node.js. Running on 127.0.0.1 only." -ForegroundColor Yellow
+        Write-Host "[Tip] Run Buka EvalRank.bat (auto-uses Node.js for instant LAN access) or run as Admin: netsh http add urlacl url=http://+:8765/ user=Everyone" -ForegroundColor Yellow
+    }
     Write-Host "Participant workbook: $workbookPath"
     while ($listener.IsListening) {
         $context = $listener.GetContext()
@@ -734,16 +822,22 @@ try {
             $path = $context.Request.Url.AbsolutePath
             $method = $context.Request.HttpMethod.ToUpperInvariant()
             $authConfig = Get-AuthConfig
+            $currentLanUrls = if ($lanEnabled) { @(Get-LanUrls 8765) } else { @() }
 
             if ($method -eq 'GET' -and $path -eq '/api/health') {
-                Send-Json $context 200 @{ ok = $true; version = 6 }
+                Send-Json $context 200 @{ ok = $true; version = 7; storageMode = 'local'; lanUrls = $currentLanUrls }
             } elseif ($method -eq 'GET' -and $path -eq '/api/session') {
                 $user = Get-AuthenticatedAdmin $context $authConfig
-                Send-Json $context 200 @{
+                $sessionPayload = @{
                     authenticated = ($null -ne $user)
                     configured = $authConfig.configured
+                    storageMode = 'local'
+                    storageConfigured = $true
+                    realtimeSync = $true
                     user = $user
                 }
+                if ($null -ne $user) { $sessionPayload.lanUrls = $currentLanUrls }
+                Send-Json $context 200 $sessionPayload
             } elseif ($method -eq 'POST' -and $path -eq '/api/login') {
                 if (-not $authConfig.configured) {
                     Send-Json $context 503 @{ error = 'Server authentication is not configured. Run Set-AdminAuth.ps1 or configure .env.local.' }
@@ -807,7 +901,14 @@ try {
                     jti = [guid]::NewGuid().ToString('N')
                 } $authConfig.sessionSecret
                 $cookieHeader = Format-AuthCookie 'evalrank_session' $token 28800
-                Send-Json $context 200 @{ authenticated = $true; user = @{ username = $authConfig.username; role = 'admin' } } @($cookieHeader)
+                Send-Json $context 200 @{
+                    authenticated = $true
+                    storageMode = 'local'
+                    storageConfigured = $true
+                    realtimeSync = $true
+                    lanUrls = $currentLanUrls
+                    user = @{ username = $authConfig.username; role = 'admin' }
+                } @($cookieHeader)
             } elseif ($method -eq 'POST' -and $path -eq '/api/logout') {
                 if (-not (Test-OriginMatchesHost $context.Request)) {
                     Send-Json $context 403 @{ error = 'Forbidden cross-origin request.' }
@@ -818,6 +919,10 @@ try {
                 $authUser = Get-AuthenticatedAdmin $context $authConfig
                 if (-not $authUser) {
                     Send-Json $context 401 @{ error = 'Authentication required.' }
+                    continue
+                }
+                if ($method -in @('POST', 'PUT', 'PATCH', 'DELETE') -and -not (Test-OriginMatchesHost $context.Request)) {
+                    Send-Json $context 403 @{ error = 'Forbidden cross-origin request.' }
                     continue
                 }
                 if ($method -eq 'GET' -and $path -eq '/api/protected') {
@@ -835,18 +940,139 @@ try {
                     }
                     $bytes = [System.IO.File]::ReadAllBytes($targetPath)
                     Send-Response $context 200 $entry.type $bytes
+                } elseif ($method -eq 'GET' -and $path -eq '/api/sync') {
+                    $clientEtag = [string]$context.Request.QueryString['etag']
+                    $clientPRev = [string]$context.Request.QueryString['pRev']
+                    $etag = Get-DiskSyncEtag
+                    if ($clientEtag -and $clientEtag -eq $etag) {
+                        Send-Json $context 200 @{ changed = $false; examsEtag = $etag }
+                    } else {
+                        $examData = Get-ExamsFromDisk
+                        $pRevStr = [string]$script:participantsRevision
+                        Send-Json $context 200 @{
+                            changed = $true
+                            exams = $examData.exams
+                            grades = $examData.grades
+                            examsEtag = $etag
+                            participantsRevision = $script:participantsRevision
+                            participantsChanged = ($clientPRev -and $clientPRev -ne $pRevStr)
+                        }
+                    }
                 } elseif ($method -eq 'GET' -and $path -eq '/api/exams') {
+                    $etag = Get-DiskSyncEtag
                     $examData = Get-ExamsFromDisk
-                    Send-Json $context 200 $examData
+                    Send-Json $context 200 @{
+                        exams = $examData.exams
+                        grades = $examData.grades
+                        examsEtag = $etag
+                        participantsRevision = $script:participantsRevision
+                    }
                 } elseif ($method -eq 'GET' -and $path -eq '/api/participants') {
                     $workbook = Get-WorkbookContext
-                    Send-Json $context 200 @{ participants = @($workbook.participants) }
+                    [void](Sync-ParticipantsRevisionFromDisk)
+                    Send-Json $context 200 @{
+                        participants = @($workbook.participants)
+                        participantsRevision = $script:participantsRevision
+                    }
                 } elseif ($method -eq 'PUT' -and $path -eq '/api/participants') {
                     $reader = [System.IO.StreamReader]::new($context.Request.InputStream, $context.Request.ContentEncoding)
-                    try { $participants = ConvertFrom-Json -InputObject $reader.ReadToEnd() } finally { $reader.Dispose() }
-                    if ($participants -isnot [System.Array]) { throw 'Participant data must be a JSON array.' }
+                    try { $bodyObj = ConvertFrom-Json -InputObject $reader.ReadToEnd() } finally { $reader.Dispose() }
+                    $participants = if ($bodyObj -is [System.Array]) { $bodyObj } elseif ($bodyObj -and $bodyObj.participants -is [System.Array]) { $bodyObj.participants } else { throw 'Participant data must be a JSON array.' }
                     Write-Participants $participants
-                    Send-Json $context 200 @{ saved = $true; count = $participants.Count }
+                    $script:lastWorkbookSig = Get-WorkbookStatSig
+                    $script:participantsRevision++
+                    $workbook = Get-WorkbookContext
+                    $examData = Get-ExamsFromDisk
+                    $etag = Get-DiskSyncEtag
+                    Send-Json $context 200 @{
+                        saved = $true
+                        count = @($workbook.participants).Count
+                        participants = @($workbook.participants)
+                        participantsRevision = $script:participantsRevision
+                        exams = $examData.exams
+                        grades = $examData.grades
+                        examsEtag = $etag
+                    }
+                } elseif ($method -eq 'PATCH' -and $path -eq '/api/participants') {
+                    $reader = [System.IO.StreamReader]::new($context.Request.InputStream, $context.Request.ContentEncoding)
+                    try { $bodyObj = ConvertFrom-Json -InputObject $reader.ReadToEnd() } finally { $reader.Dispose() }
+                    $workbook = Get-WorkbookContext
+                    $currentList = @($workbook.participants)
+                    $action = [string]$bodyObj.action
+                    $resultMeta = @{ action = $action }
+
+                    if ($action -eq 'upsert') {
+                        $p = $bodyObj.participant
+                        $prevId = [string]$bodyObj.previousId
+                        $nrp = ([string]$p.nrp).Trim()
+                        $name = ([string]$p.name).Trim()
+                        $rank = ([string]$p.rank).Trim()
+                        if (-not $name -or -not $nrp -or -not $rank) { throw 'Military Rank, Personnel ID, and Full Name are required.' }
+                        $newId = 'p_nrp_' + [uri]::EscapeDataString($nrp).Replace("'", '%27')
+                        $dup = $currentList | Where-Object { $_.nrp -eq $nrp -and $_.id -ne $(if ($prevId) { $prevId } else { $newId }) } | Select-Object -First 1
+                        if ($dup) { Send-Json $context 409 @{ error = "Personnel ID $nrp is already registered." }; continue }
+                        $updatedList = [System.Collections.ArrayList]::new()
+                        $matched = $false
+                        foreach ($item in $currentList) {
+                            $matchKey = if ($prevId) { $prevId } else { $newId }
+                            if ($item.id -eq $matchKey) {
+                                $matched = $true
+                                [void]$updatedList.Add(@{ id = $newId; nrp = $nrp; rank = $rank; name = $name; position = ([string]$p.position).Trim(); unit = ([string]$p.unit).Trim(); originalOrder = $item.originalOrder })
+                            } else {
+                                [void]$updatedList.Add($item)
+                            }
+                        }
+                        if (-not $matched) {
+                            [void]$updatedList.Add(@{ id = $newId; nrp = $nrp; rank = $rank; name = $name; position = ([string]$p.position).Trim(); unit = ([string]$p.unit).Trim(); originalOrder = $currentList.Count })
+                        }
+                        Write-Participants $updatedList.ToArray()
+                    } elseif ($action -eq 'delete') {
+                        $delId = [string]$bodyObj.id
+                        $nextList = @($currentList | Where-Object { $_.id -ne $delId })
+                        Write-Participants $nextList
+                    } elseif ($action -eq 'merge') {
+                        $incoming = @($bodyObj.participants)
+                        $seenNrps = @{}
+                        foreach ($item in $currentList) { if ($item.nrp) { $seenNrps[$item.nrp] = $true } }
+                        $mergedList = [System.Collections.ArrayList]::new()
+                        foreach ($item in $currentList) { [void]$mergedList.Add($item) }
+                        $added = 0; $skipped = 0
+                        foreach ($inc in $incoming) {
+                            $nrp = ([string]$inc.nrp).Trim()
+                            $name = ([string]$inc.name).Trim()
+                            if (-not $name) { continue }
+                            if ($nrp -and $seenNrps.ContainsKey($nrp)) { $skipped++; continue }
+                            if ($nrp) { $seenNrps[$nrp] = $true }
+                            [void]$mergedList.Add(@{
+                                nrp = $nrp; rank = ([string]$inc.rank).Trim(); name = $name;
+                                position = ([string]$inc.position).Trim(); unit = ([string]$inc.unit).Trim()
+                            })
+                            $added++
+                        }
+                        Write-Participants $mergedList.ToArray()
+                        $resultMeta.addedCount = $added
+                        $resultMeta.skippedDuplicates = $skipped
+                    } else {
+                        Send-Json $context 400 @{ error = 'Unsupported participant patch action.' }
+                        continue
+                    }
+
+                    $script:lastWorkbookSig = Get-WorkbookStatSig
+                    $script:participantsRevision++
+                    $newWb = Get-WorkbookContext
+                    $examData = Get-ExamsFromDisk
+                    $etag = Get-DiskSyncEtag
+                    $respObj = @{
+                        saved = $true
+                        count = @($newWb.participants).Count
+                        participants = @($newWb.participants)
+                        participantsRevision = $script:participantsRevision
+                        exams = $examData.exams
+                        grades = $examData.grades
+                        examsEtag = $etag
+                    }
+                    foreach ($k in $resultMeta.Keys) { $respObj[$k] = $resultMeta[$k] }
+                    Send-Json $context 200 $respObj
                 } elseif ($method -eq 'POST' -and $path -eq '/api/exam-folders') {
                     $reader = [System.IO.StreamReader]::new($context.Request.InputStream, $context.Request.ContentEncoding)
                     try { $payload = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
@@ -857,7 +1083,8 @@ try {
                     [void](New-Item -ItemType Directory -Path $info.Path -Force)
                     $metaObj = Build-ExamMetaObject $payload $info.Name @{}
                     Write-ExamMetaFile $info.Path $metaObj
-                    Send-Json $context 200 @{ folderName = $info.Name; id = $metaObj.id }
+                    $etag = Get-DiskSyncEtag
+                    Send-Json $context 200 @{ folderName = $info.Name; id = $metaObj.id; examsEtag = $etag }
                 } elseif ($method -eq 'PUT' -and $path -eq '/api/exam-folders') {
                     $reader = [System.IO.StreamReader]::new($context.Request.InputStream, $context.Request.ContentEncoding)
                     try { $payload = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
@@ -891,23 +1118,59 @@ try {
                         Write-ExamMetaFile $newInfo.Path $metaObj
                     }
                     $hasReport = @(Get-ChildItem -LiteralPath $newInfo.Path -Filter 'hasil_ujian_*.xlsx' -File -ErrorAction SilentlyContinue).Count -gt 0
-                    Send-Json $context 200 @{ folderName = $newInfo.Name; hasReport = $hasReport }
-                } elseif ($method -eq 'PUT' -and $path -eq '/api/exam-grades') {
+                    $etag = Get-DiskSyncEtag
+                    Send-Json $context 200 @{ folderName = $newInfo.Name; hasReport = $hasReport; examsEtag = $etag }
+                } elseif (($method -eq 'PUT' -or $method -eq 'PATCH') -and $path -eq '/api/exam-grades') {
                     $reader = [System.IO.StreamReader]::new($context.Request.InputStream, $context.Request.ContentEncoding)
                     try { $payload = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
                     $info = Get-ExamDirectoryInfo ([string]$payload.folderName)
                     if (-not (Test-Path -LiteralPath $info.Path -PathType Container)) {
+                        if ($method -eq 'PATCH') {
+                            Send-Json $context 404 @{ error = 'Exam was deleted on another device.'; code = 'EXAM_NOT_FOUND' }
+                            continue
+                        }
                         [void](New-Item -ItemType Directory -Path $info.Path -Force)
                     }
-                    $metaObj = Build-ExamMetaObject $payload.exam $info.Name $payload.grades
+                    $metaPath = Join-Path $info.Path 'exam.json'
+                    $mergedGrades = @{}
+                    $existingMeta = $null
+                    if (Test-Path -LiteralPath $metaPath -PathType Leaf) {
+                        try {
+                            $existingMeta = (Get-Content -LiteralPath $metaPath -Raw -Encoding UTF8) | ConvertFrom-Json
+                            if ($existingMeta.grades) {
+                                foreach ($prop in $existingMeta.grades.PSObject.Properties) {
+                                    $mergedGrades[$prop.Name] = $prop.Value
+                                }
+                            }
+                        } catch {}
+                    }
+                    if ($method -eq 'PATCH' -and $existingMeta -and $payload.exam -and $payload.exam.scoringMode) {
+                        $srvMode = if ($existingMeta.scoringMode -eq 'direct') { 'direct' } else { 'questions' }
+                        $cliMode = if ($payload.exam.scoringMode -eq 'direct') { 'direct' } else { 'questions' }
+                        if ($srvMode -ne $cliMode) {
+                            Send-Json $context 409 @{ error = 'Exam scoring mode was changed on another device.'; code = 'EXAM_MODE_CHANGED' }
+                            continue
+                        }
+                    }
+                    $incomingMap = if ($method -eq 'PATCH' -and $payload.changes) { $payload.changes } else { $payload.grades }
+                    if ($method -eq 'PUT') { $mergedGrades = @{} }
+                    if ($incomingMap) {
+                        foreach ($prop in $incomingMap.PSObject.Properties) {
+                            $mergedGrades[$prop.Name] = $prop.Value
+                        }
+                    }
+                    $examInput = if ($existingMeta -and $method -eq 'PATCH') { $existingMeta } else { $payload.exam }
+                    $metaObj = Build-ExamMetaObject $examInput $info.Name $mergedGrades
                     Write-ExamMetaFile $info.Path $metaObj
-                    Send-Json $context 200 @{ saved = $true }
+                    $etag = Get-DiskSyncEtag
+                    Send-Json $context 200 @{ saved = $true; examId = $metaObj.id; grades = $mergedGrades; examsEtag = $etag }
                 } elseif ($method -eq 'DELETE' -and $path -eq '/api/exam-folders') {
                     $info = Get-ExamDirectoryInfo ([string]$context.Request.QueryString['folderName'])
                     if (Test-Path -LiteralPath $info.Path -PathType Container) {
                         Remove-Item -LiteralPath $info.Path -Recurse -Force
                     }
-                    Send-Json $context 200 @{ deleted = $true; folderName = $info.Name }
+                    $etag = Get-DiskSyncEtag
+                    Send-Json $context 200 @{ deleted = $true; folderName = $info.Name; examsEtag = $etag }
                 } elseif ($method -eq 'POST' -and $path -eq '/api/exam-results') {
                     $info = Get-ExamDirectoryInfo ([string]$context.Request.QueryString['folderName'])
                     $safeFileName = [System.IO.Path]::GetFileName([string]$context.Request.QueryString['fileName'])
@@ -941,6 +1204,8 @@ try {
         }
     }
 } finally {
-    $listener.Stop()
-    $listener.Close()
+    if ($listener) {
+        try { $listener.Stop() } catch {}
+        try { $listener.Close() } catch {}
+    }
 }

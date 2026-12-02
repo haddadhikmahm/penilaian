@@ -1,4 +1,4 @@
-﻿// =========================================================================
+// =========================================================================
 // 1. MILITARY RANK HIERARCHY & SORTING ENGINE (TNI AU / TNI)
 // =========================================================================
 const RANK_HIERARCHY_RULES = [
@@ -69,9 +69,10 @@ function sortByRank(list) {
 }
 
 // =========================================================================
-// 2. STATE & LINKED PARTICIPANT WORKBOOK
+// 2. STATE, CLOUD EXCEL STORAGE & REALTIME SYNC ENGINE
 // =========================================================================
 const STORAGE_KEY = 'evalrank_pro_enterprise_v5';
+const SYNC_CHANNEL_NAME = 'evalrank_realtime_sync_v1';
 
 let appState = {
     participants: [], // { id, nrp, rank, name, position, unit, originalOrder }
@@ -91,10 +92,262 @@ let examFolderSyncInFlight = false;
 let lastExamFolderSyncAt = 0;
 const legacyParticipantIds = new Map();
 
+let serverSessionInfo = null;
+let syncPollTimer = null;
+let syncInFlight = false;
+let currentExamsEtag = '';
+let currentParticipantsRevision = '';
+let currentParticipantsEtag = '';
+let lastSyncActivityAt = Date.now();
+let lastSyncAttemptAt = 0;
+let lastSuccessfulSyncAt = 0;
+let syncBroadcastChannel = null;
+let realtimeListenersBound = false;
+const dirtyGradeEntries = new Map(); // Map<examId, Map<participantId, { record, dirtySeq }>>
+let gradeDirtySeqCounter = 0;
+
 function usesLocalWorkbookServer() {
+    if (serverSessionInfo && serverSessionInfo.storageMode === 'local') return true;
+    if (serverSessionInfo && (serverSessionInfo.storageMode === 'blob' || serverSessionInfo.storageMode === 'none')) return false;
     return location.protocol === 'http:' &&
         (location.hostname === '127.0.0.1' || location.hostname === 'localhost') &&
         location.port === '8765';
+}
+
+function usesCloudBlobServer() {
+    return !usesLocalWorkbookServer() &&
+        Boolean(serverSessionInfo && serverSessionInfo.storageMode === 'blob');
+}
+
+function usesSharedServer() {
+    return usesLocalWorkbookServer() || usesCloudBlobServer();
+}
+
+function usesRealtimeSyncServer() {
+    return usesCloudBlobServer() || (usesLocalWorkbookServer() && Boolean(serverSessionInfo?.realtimeSync));
+}
+
+function updateLanAccessBadge() {
+    const btn = document.getElementById('lanAccessButton');
+    const textEl = document.getElementById('lanAccessText');
+    if (!btn || !textEl) return;
+    const lanUrls = usesLocalWorkbookServer() && Array.isArray(serverSessionInfo?.lanUrls)
+        ? serverSessionInfo.lanUrls
+        : [];
+    if (lanUrls.length === 0) {
+        btn.classList.add('hidden');
+        return;
+    }
+    const primaryUrl = lanUrls[0];
+    textEl.textContent = primaryUrl.replace(/^https?:\/\//, '');
+    btn.title = `Open on other devices (same Wi-Fi/LAN): ${lanUrls.join(', ')} (click to copy)`;
+    btn.classList.remove('hidden');
+}
+
+async function copyLanAccessUrl() {
+    const lanUrls = Array.isArray(serverSessionInfo?.lanUrls) ? serverSessionInfo.lanUrls : [];
+    const targetUrl = lanUrls[0] || location.origin;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        try {
+            await navigator.clipboard.writeText(targetUrl);
+            showToast(`LAN URL copied: ${targetUrl} — open on other devices in the same Wi-Fi.`, 'success');
+            return;
+        } catch {
+            // Fall through to prompt fallback when clipboard permission is unavailable over HTTP
+        }
+    }
+    window.prompt('Open this LAN URL on other devices in the same Wi-Fi:', targetUrl);
+}
+
+function setSyncUiStatus(state, customText = '') {
+    const dot = document.getElementById('syncStatusDot');
+    const text = document.getElementById('syncStatusText');
+    const icon = document.getElementById('syncStatusIcon');
+    const btn = document.getElementById('syncStatusButton');
+    if (!dot || !text || !btn) return;
+
+    const timeLabel = lastSuccessfulSyncAt
+        ? new Date(lastSuccessfulSyncAt).toLocaleTimeString()
+        : '';
+    const isLocal = usesLocalWorkbookServer();
+    const storageDesc = isLocal ? 'LAN Excel server' : 'Excel cloud storage';
+
+    const styles = {
+        synced: {
+            dot: 'bg-emerald-500',
+            text: customText || (isLocal ? 'LAN Sync' : 'Live Sync'),
+            spin: false,
+            title: timeLabel ? `Synced with ${storageDesc} at ${timeLabel}. Click to sync now.` : `Synced with ${storageDesc}. Click to sync now.`
+        },
+        syncing: {
+            dot: 'bg-brand-500 animate-pulse',
+            text: customText || 'Syncing...',
+            spin: true,
+            title: 'Checking for updates across devices...'
+        },
+        saving: {
+            dot: 'bg-amber-500 animate-pulse',
+            text: customText || 'Saving...',
+            spin: true,
+            title: `Saving changes to ${storageDesc}...`
+        },
+        local: {
+            dot: 'bg-sky-500',
+            text: customText || 'Local Server',
+            spin: false,
+            title: 'Connected to local EvalRankServer. Click to reload.'
+        },
+        offline: {
+            dot: 'bg-amber-500',
+            text: customText || 'Browser Only',
+            spin: false,
+            title: 'Data stored in this browser only. Configure BLOB_READ_WRITE_TOKEN for cross-device sync.'
+        },
+        error: {
+            dot: 'bg-rose-500',
+            text: customText || 'Sync Error',
+            spin: false,
+            title: customText || 'Failed to sync with server. Click to retry.'
+        }
+    };
+
+    const cfg = styles[state] || styles.offline;
+    dot.className = `w-2 h-2 rounded-full shrink-0 ${cfg.dot}`;
+    text.textContent = cfg.text;
+    btn.title = cfg.title;
+    if (icon) {
+        icon.classList.toggle('animate-spin', Boolean(cfg.spin));
+    }
+}
+
+function markSyncActivity() {
+    const prev = lastSyncActivityAt;
+    lastSyncActivityAt = Date.now();
+    if (usesRealtimeSyncServer() && (Date.now() - prev) > 30000) {
+        scheduleNextSyncPoll();
+    }
+}
+
+function getAdaptivePollDelayMs() {
+    const idleMs = Date.now() - lastSyncActivityAt;
+    if (usesLocalWorkbookServer()) {
+        return idleMs < 60 * 1000 ? 2000 : 4000;
+    }
+    if (idleMs < 2 * 60 * 1000) return 3000;
+    if (idleMs < 10 * 60 * 1000) return 10000;
+    return 20000;
+}
+
+function scheduleNextSyncPoll() {
+    if (syncPollTimer) {
+        clearTimeout(syncPollTimer);
+        syncPollTimer = null;
+    }
+    if (!usesRealtimeSyncServer() || document.hidden) return;
+    syncPollTimer = setTimeout(() => {
+        runCloudSync({ reason: 'poll' });
+    }, getAdaptivePollDelayMs());
+}
+
+function broadcastSyncHint(payload = {}) {
+    if (syncBroadcastChannel) {
+        try {
+            syncBroadcastChannel.postMessage({ ...payload, ts: Date.now() });
+        } catch {
+            // Ignore broadcast failures in restricted contexts
+        }
+    }
+}
+
+function setupRealtimeSyncListeners() {
+    if (realtimeListenersBound) return;
+    realtimeListenersBound = true;
+
+    if (typeof BroadcastChannel === 'function') {
+        try {
+            syncBroadcastChannel = new BroadcastChannel(SYNC_CHANNEL_NAME);
+            syncBroadcastChannel.onmessage = () => {
+                if (usesRealtimeSyncServer()) {
+                    markSyncActivity();
+                    runCloudSync({ reason: 'broadcast', forceParticipants: true });
+                } else if (usesLocalWorkbookServer()) {
+                    loadExamsFromLocalServer(true);
+                    loadParticipantsFromLocalServer(true);
+                }
+            };
+        } catch {
+            syncBroadcastChannel = null;
+        }
+    }
+
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') {
+            if (usesRealtimeSyncServer()) {
+                flushAllPendingGradeSaves({ keepalive: true });
+                if (syncPollTimer) {
+                    clearTimeout(syncPollTimer);
+                    syncPollTimer = null;
+                }
+            }
+        } else if (document.visibilityState === 'visible') {
+            if (usesRealtimeSyncServer()) {
+                markSyncActivity();
+                if (Date.now() - lastSyncAttemptAt >= 1000) {
+                    runCloudSync({ reason: 'visible' });
+                } else {
+                    scheduleNextSyncPoll();
+                }
+            }
+        }
+    });
+
+    window.addEventListener('pagehide', () => {
+        if (usesRealtimeSyncServer()) {
+            flushAllPendingGradeSaves({ keepalive: true });
+        }
+    });
+
+    window.addEventListener('focus', () => {
+        if (usesRealtimeSyncServer()) {
+            markSyncActivity();
+            if (Date.now() - lastSyncAttemptAt >= 1200) {
+                runCloudSync({ reason: 'focus' });
+            }
+            return;
+        }
+        if (!usesLocalWorkbookServer()) return;
+        if (Date.now() - lastExamFolderSyncAt < 2500) return;
+        if (examGradesSaveTimers.size > 0) return;
+        const activeEl = document.activeElement;
+        if (activeEl && activeEl.classList && (activeEl.classList.contains('grade-input') || activeEl.tagName === 'INPUT')) return;
+        const anyModalOpen = ['examModal', 'participantModal', 'importParticipantsModal', 'confirmModal'].some(id => {
+            const modal = document.getElementById(id);
+            return modal && !modal.classList.contains('hidden');
+        });
+        if (!anyModalOpen) loadExamsFromLocalServer(true);
+    });
+}
+
+async function manualSyncNow() {
+    if (usesRealtimeSyncServer()) {
+        markSyncActivity();
+        await runCloudSync({ reason: 'manual', forceParticipants: true, showSpin: true });
+        showToast('Synced latest Excel and exam data.', 'success');
+        return;
+    }
+    if (usesLocalWorkbookServer()) {
+        await Promise.all([
+            loadParticipantsFromLocalServer(),
+            loadExamsFromLocalServer(false)
+        ]);
+        showToast('Reloaded data from local server.', 'success');
+        return;
+    }
+    if (participantWorkbookHandle) {
+        await refreshParticipantWorkbook();
+        return;
+    }
+    showToast('Cloud Excel sync requires BLOB_READ_WRITE_TOKEN in Vercel.', 'warning');
 }
 
 async function authFetch(url, options = {}) {
@@ -118,33 +371,50 @@ function createParticipantId(nrp, rowIndex) {
         : `p_row_${rowIndex}`;
 }
 
-function initApp() {
+function initApp(sessionInfo) {
+    serverSessionInfo = sessionInfo || window.__EVALRANK_SESSION_INFO__ || serverSessionInfo || {};
+    dirtyGradeEntries.clear();
+    if (syncPollTimer) {
+        clearTimeout(syncPollTimer);
+        syncPollTimer = null;
+    }
+    currentExamsEtag = '';
+    currentParticipantsRevision = '';
+    currentParticipantsEtag = '';
+
     const saved = localStorage.getItem(STORAGE_KEY);
+    const isShared = usesSharedServer();
     const isLocalServer = usesLocalWorkbookServer();
+    const isCloudBlob = usesCloudBlobServer();
+
     if (saved) {
         try {
             const parsed = JSON.parse(saved);
-            (parsed.participants || []).forEach((participant, index) => {
-                const nrp = String(participant.nrp || '').trim();
-                const id = participant.id || participant.uid || createParticipantId(nrp, index);
-                if (nrp) legacyParticipantIds.set(nrp, id);
-            });
+            if (!isShared) {
+                (parsed.participants || []).forEach((participant, index) => {
+                    const nrp = String(participant.nrp || '').trim();
+                    const id = participant.id || participant.uid || createParticipantId(nrp, index);
+                    if (nrp) legacyParticipantIds.set(nrp, id);
+                });
+            }
             appState = {
                 ...appState,
-                ...parsed,
-                participants: (!isLocalServer && Array.isArray(parsed.participants)) ? parsed.participants : [],
-                exams: Array.isArray(parsed.exams) ? parsed.exams : [],
-                grades: parsed.grades || {}
+                activeExamId: parsed.activeExamId || null,
+                participants: (!isShared && Array.isArray(parsed.participants)) ? parsed.participants : [],
+                exams: (!isShared && Array.isArray(parsed.exams)) ? parsed.exams : [],
+                grades: (!isShared && parsed.grades) ? parsed.grades : {}
             };
         } catch (e) {
             console.error('Failed to parse saved state:', e);
         }
+    } else {
+        appState = { participants: [], exams: [], activeExamId: null, grades: {} };
     }
 
     appState.exams = Array.isArray(appState.exams) ? appState.exams : [];
     appState.grades = appState.grades || {};
 
-    if (!isLocalServer) {
+    if (!isShared) {
         const starterExam = appState.exams.find(exam =>
             exam.title === 'Preliminary Training GCI Batch 2 Assessment' &&
             !exam.folderName &&
@@ -159,33 +429,48 @@ function initApp() {
         ? appState.activeExamId
         : (appState.exams[0]?.id || null);
 
+    const cloudBanner = document.getElementById('cloudStorageWarningBanner');
+    if (cloudBanner) {
+        const showUnconfiguredBanner = !isLocalServer && !isCloudBlob &&
+            (location.protocol === 'http:' || location.protocol === 'https:');
+        cloudBanner.classList.toggle('hidden', !showUnconfiguredBanner);
+    }
+
     saveState();
     setupDragAndDrop();
     setupModalListeners();
+    setupRealtimeSyncListeners();
+    updateLanAccessBadge();
     renderAll();
     switchTab(getTabFromLocation(), { replaceUrl: true });
-    restoreParticipantWorkbook();
-    if (isLocalServer) {
-        loadExamsFromLocalServer();
-        window.addEventListener('focus', () => {
-            if (Date.now() - lastExamFolderSyncAt < 2500) return;
-            if (examGradesSaveTimers.size > 0) return;
-            const activeEl = document.activeElement;
-            if (activeEl && activeEl.classList && (activeEl.classList.contains('grade-input') || activeEl.tagName === 'INPUT')) return;
-            const anyModalOpen = ['examModal', 'participantModal', 'importParticipantsModal', 'confirmModal'].some(id => {
-                const modal = document.getElementById(id);
-                return modal && !modal.classList.contains('hidden');
-            });
-            if (!anyModalOpen) loadExamsFromLocalServer(true);
+
+    if (usesRealtimeSyncServer()) {
+        setSyncUiStatus('syncing', 'Connecting...');
+        Promise.all([
+            loadParticipantsFromLocalServer(true),
+            loadExamsFromLocalServer(false)
+        ]).then(() => {
+            lastSuccessfulSyncAt = Date.now();
+            setSyncUiStatus('synced');
+            scheduleNextSyncPoll();
+        }).catch(() => {
+            setSyncUiStatus('error');
+            scheduleNextSyncPoll();
         });
+    } else if (isLocalServer) {
+        setSyncUiStatus('local');
+        restoreParticipantWorkbook();
+        loadExamsFromLocalServer();
     } else {
+        setSyncUiStatus('offline');
+        restoreParticipantWorkbook();
         restoreExamDirectory();
     }
 }
 
 function saveState() {
     try {
-        const stateToStore = usesLocalWorkbookServer()
+        const stateToStore = usesSharedServer()
             ? { activeExamId: appState.activeExamId }
             : { ...appState, participants: participantWorkbookHandle ? [] : appState.participants };
         localStorage.setItem(STORAGE_KEY, JSON.stringify(stateToStore));
@@ -193,103 +478,386 @@ function saveState() {
         showToast('Unable to save changes to browser localStorage.', 'error');
     }
     const participantSnapshot = JSON.stringify(appState.participants);
-    if (usesLocalWorkbookServer() && lastSyncedParticipantSnapshot !== null) {
+    if (usesLocalWorkbookServer() && !usesRealtimeSyncServer() && lastSyncedParticipantSnapshot !== null) {
         queueLocalWorkbookSave(participantSnapshot);
-    } else if (participantWorkbookHandle) {
+    } else if (!usesSharedServer() && participantWorkbookHandle) {
         queueParticipantWorkbookSave(participantSnapshot);
     }
 }
 
+function normalizeServerExamsPayload(result) {
+    const examsRaw = Array.isArray(result.exams)
+        ? result.exams
+        : (result.exams ? [result.exams] : []);
+    const normalizedExams = examsRaw.map(ex => ({
+        id: String(ex.id),
+        title: String(ex.title || ex.folderName || 'Exam'),
+        folderName: String(ex.folderName || createExamFolderName(String(ex.title || 'Exam'))),
+        scoringMode: ex.scoringMode === 'direct' ? 'direct' : 'questions',
+        questionCount: ex.scoringMode === 'direct' ? null : Math.max(1, parseInt(ex.questionCount, 10) || 44),
+        passingScore: getExamPassingScore(ex),
+        createdAt: ex.createdAt || new Date().toISOString()
+    }));
+    const normalizedGrades = {};
+    const rawGrades = result.grades || {};
+    normalizedExams.forEach(ex => {
+        const g = rawGrades[ex.id];
+        normalizedGrades[ex.id] = (g && typeof g === 'object') ? JSON.parse(JSON.stringify(g)) : {};
+    });
+    return { normalizedExams, normalizedGrades };
+}
+
+function applyRemoteExamsState(remoteExams, remoteGrades, silent = true) {
+    const { normalizedExams, normalizedGrades } = normalizeServerExamsPayload({
+        exams: remoteExams,
+        grades: remoteGrades
+    });
+
+    // Preserve any local unsaved/in-flight dirty grade edits so typing is never clobbered
+    const examById = new Map(normalizedExams.map(ex => [ex.id, ex]));
+    dirtyGradeEntries.forEach((pMap, examId) => {
+        if (!examById.has(examId)) {
+            dirtyGradeEntries.delete(examId);
+            return;
+        }
+        if (!normalizedGrades[examId]) normalizedGrades[examId] = {};
+        pMap.forEach((entry, pid) => {
+            normalizedGrades[examId][pid] = { ...entry.record };
+        });
+    });
+
+    const prevExamsJson = JSON.stringify(appState.exams);
+    const nextExamsJson = JSON.stringify(normalizedExams);
+    const prevGradesJson = JSON.stringify(appState.grades);
+    const nextGradesJson = JSON.stringify(normalizedGrades);
+    const examsChanged = prevExamsJson !== nextExamsJson;
+    const gradesChanged = prevGradesJson !== nextGradesJson;
+
+    if (silent && !examsChanged && !gradesChanged) {
+        return false;
+    }
+
+    const hadActiveId = appState.activeExamId;
+    appState.exams = normalizedExams;
+    appState.grades = normalizedGrades;
+    appState.activeExamId = normalizedExams.some(ex => ex.id === hadActiveId)
+        ? hadActiveId
+        : (normalizedExams[0]?.id || null);
+
+    if (silent && hadActiveId && !normalizedExams.some(ex => ex.id === hadActiveId)) {
+        showToast('Active exam was removed on another device.', 'info');
+    }
+
+    saveState();
+
+    const activeEl = document.activeElement;
+    const isTypingGradeInput = Boolean(
+        activeEl &&
+        activeEl.classList &&
+        activeEl.classList.contains('grade-input') &&
+        document.getElementById('gradingTableBody')?.contains(activeEl)
+    );
+
+    if (isTypingGradeInput && !examsChanged && currentActiveTab === 'grading') {
+        const activeExam = getActiveExam();
+        if (activeExam) {
+            const activeInputId = activeEl.id;
+            const examGrades = appState.grades[activeExam.id] || {};
+            const mode = getExamScoringMode(activeExam);
+            const field = mode === 'direct' ? 'directScore' : 'correctCount';
+            const prefix = mode === 'direct' ? 'input-direct-' : 'input-correct-';
+
+            appState.participants.forEach(p => {
+                const inputId = `${prefix}${p.id}`;
+                if (inputId === activeInputId) return;
+                if (dirtyGradeEntries.get(activeExam.id)?.has(p.id)) return;
+                const inputEl = document.getElementById(inputId);
+                if (inputEl) {
+                    const rec = examGrades[p.id];
+                    const nextVal = (rec && rec[field] !== null && rec[field] !== undefined) ? String(rec[field]) : '';
+                    if (inputEl.value !== nextVal) {
+                        inputEl.value = nextVal;
+                    }
+                    updateRowDisplayOnly(activeExam, p.id);
+                }
+            });
+            renderChromeAndMetrics();
+            return true;
+        }
+    }
+
+    let focusedId = null;
+    let selStart = null;
+    let selEnd = null;
+    if (isTypingGradeInput) {
+        focusedId = activeEl.id;
+        try {
+            selStart = activeEl.selectionStart;
+            selEnd = activeEl.selectionEnd;
+        } catch {
+            // Number inputs may not support selectionStart in some browsers
+        }
+    }
+
+    renderAll();
+
+    if (focusedId) {
+        const restoredEl = document.getElementById(focusedId);
+        if (restoredEl) {
+            restoredEl.focus();
+            if (selStart !== null && selEnd !== null) {
+                try { restoredEl.setSelectionRange(selStart, selEnd); } catch {}
+            }
+        }
+    }
+    return true;
+}
+
+async function runCloudSync({ reason = 'poll', forceParticipants = false, showSpin = false } = {}) {
+    if (!usesRealtimeSyncServer() || syncInFlight) return;
+    if (!document.getElementById('activeExamSelect')) return;
+
+    syncInFlight = true;
+    lastSyncAttemptAt = Date.now();
+    if (showSpin) setSyncUiStatus('syncing');
+
+    try {
+        const params = new URLSearchParams();
+        if (currentExamsEtag) params.set('etag', currentExamsEtag);
+        if (currentParticipantsRevision) params.set('pRev', currentParticipantsRevision);
+
+        const response = await authFetch(`/api/sync?${params.toString()}`, { cache: 'no-store' });
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok) {
+            throw new Error(result.error || 'Sync failed.');
+        }
+
+        lastExamFolderSyncAt = Date.now();
+        lastSuccessfulSyncAt = Date.now();
+
+        if (result.changed) {
+            markSyncActivity();
+            if (result.examsEtag) currentExamsEtag = String(result.examsEtag);
+            applyRemoteExamsState(result.exams, result.grades, true);
+            const nextPRev = result.participantsRevision !== undefined ? String(result.participantsRevision) : '';
+            const needParticipants = forceParticipants || (nextPRev && nextPRev !== currentParticipantsRevision);
+            if (nextPRev) currentParticipantsRevision = nextPRev;
+            if (needParticipants) {
+                await loadParticipantsFromLocalServer(true);
+            }
+        } else {
+            if (result.examsEtag) currentExamsEtag = String(result.examsEtag);
+            if (forceParticipants) {
+                await loadParticipantsFromLocalServer(true);
+            }
+        }
+
+        if (examGradesSaveTimers.size === 0) {
+            setSyncUiStatus('synced');
+        }
+    } catch (error) {
+        if (error.message !== 'Authentication required.') {
+            console.warn(`Sync (${reason}) failed:`, error);
+            setSyncUiStatus('error', error.message || 'Sync Error');
+        }
+    } finally {
+        syncInFlight = false;
+        scheduleNextSyncPoll();
+    }
+}
+
 async function loadExamsFromLocalServer(silent = false) {
-    if (!usesLocalWorkbookServer() || examFolderSyncInFlight) return;
+    if (!usesSharedServer() || examFolderSyncInFlight) return;
     examFolderSyncInFlight = true;
     try {
         const response = await authFetch('/api/exams', { cache: 'no-store' });
         const result = await response.json();
         if (!response.ok) {
-            if (response.status === 404) {
+            if (response.status === 404 && usesLocalWorkbookServer()) {
                 throw new Error('Local server is outdated. Please double-click Buka EvalRank.bat to restart the server.');
             }
-            throw new Error(result.error || 'Failed to read exams folder.');
+            throw new Error(result.error || 'Failed to read exams data.');
         }
-        const examsRaw = Array.isArray(result.exams)
-            ? result.exams
-            : (result.exams ? [result.exams] : []);
-        const normalizedExams = examsRaw.map(ex => ({
-            id: String(ex.id),
-            title: String(ex.title || ex.folderName || 'Exam'),
-            folderName: String(ex.folderName || createExamFolderName(String(ex.title || 'Exam'))),
-            scoringMode: ex.scoringMode === 'direct' ? 'direct' : 'questions',
-            questionCount: ex.scoringMode === 'direct' ? null : Math.max(1, parseInt(ex.questionCount, 10) || 44),
-            passingScore: getExamPassingScore(ex),
-            createdAt: ex.createdAt || new Date().toISOString()
-        }));
-        const normalizedGrades = {};
-        const rawGrades = result.grades || {};
-        normalizedExams.forEach(ex => {
-            const g = rawGrades[ex.id];
-            normalizedGrades[ex.id] = (g && typeof g === 'object') ? g : {};
-        });
-
-        const prevJson = JSON.stringify({ exams: appState.exams, grades: appState.grades });
-        const nextJson = JSON.stringify({ exams: normalizedExams, grades: normalizedGrades });
+        if (result.examsEtag) currentExamsEtag = String(result.examsEtag);
+        if (result.participantsRevision !== undefined) {
+            currentParticipantsRevision = String(result.participantsRevision);
+        }
         lastExamFolderSyncAt = Date.now();
-
-        if (!silent || prevJson !== nextJson) {
-            appState.exams = normalizedExams;
-            appState.grades = normalizedGrades;
-            appState.activeExamId = normalizedExams.some(ex => ex.id === appState.activeExamId)
-                ? appState.activeExamId
-                : (normalizedExams[0]?.id || null);
-            saveState();
-            renderAll();
-        }
+        lastSuccessfulSyncAt = Date.now();
+        applyRemoteExamsState(result.exams, result.grades, silent);
     } catch (error) {
-        console.error('Unable to load exams from folder:', error);
-        if (!silent) showToast(`Failed to load exams from folder: ${error.message}`, 'error');
+        console.error('Unable to load exams from server:', error);
+        if (!silent) showToast(`Failed to load exams: ${error.message}`, 'error');
+        if (usesRealtimeSyncServer()) setSyncUiStatus('error', error.message);
     } finally {
         examFolderSyncInFlight = false;
     }
 }
 
-function queueExamGradesSave(exam) {
-    if (!usesLocalWorkbookServer() || !exam) return;
-    const folderName = exam.folderName || createExamFolderName(exam.title);
-    const examId = exam.id;
+function flushExamGradesSave(examId, { keepalive = false } = {}) {
     if (examGradesSaveTimers.has(examId)) {
         clearTimeout(examGradesSaveTimers.get(examId));
-    }
-    const timer = setTimeout(() => {
         examGradesSaveTimers.delete(examId);
-        const latestExam = appState.exams.find(e => e.id === examId) || exam;
-        const payload = JSON.stringify({
-            folderName,
-            exam: latestExam,
-            grades: appState.grades[examId] || {}
+    }
+
+    if (usesRealtimeSyncServer()) {
+        const dirtyMap = dirtyGradeEntries.get(examId);
+        if (!dirtyMap || dirtyMap.size === 0) return;
+
+        const latestExam = appState.exams.find(e => e.id === examId);
+        if (!latestExam) {
+            dirtyGradeEntries.delete(examId);
+            return;
+        }
+
+        const changes = {};
+        const sentSeqs = new Map();
+        dirtyMap.forEach((entry, pid) => {
+            changes[pid] = { ...entry.record };
+            sentSeqs.set(pid, entry.dirtySeq);
         });
+
+        const payload = JSON.stringify({
+            examId: latestExam.id,
+            folderName: latestExam.folderName || createExamFolderName(latestExam.title),
+            exam: latestExam,
+            changes
+        });
+
+        if (keepalive && navigator.onLine !== false) {
+            fetch('/api/exam-grades', {
+                method: 'PATCH',
+                credentials: 'same-origin',
+                keepalive: true,
+                headers: { 'Content-Type': 'application/json' },
+                body: payload
+            }).catch(() => undefined);
+            return;
+        }
+
+        setSyncUiStatus('saving', 'Saving...');
         examGradesWriteQueue = examGradesWriteQueue
             .catch(() => undefined)
             .then(async () => {
                 const response = await authFetch('/api/exam-grades', {
-                    method: 'PUT',
+                    method: 'PATCH',
                     headers: { 'Content-Type': 'application/json' },
                     body: payload
                 });
+                const result = await response.json().catch(() => ({}));
                 if (!response.ok) {
-                    if (response.status === 404) {
-                        throw new Error('Local server needs restart. Please re-run Buka EvalRank.bat.');
+                    if (response.status === 409 && result.code === 'EXAM_MODE_CHANGED') {
+                        dirtyGradeEntries.delete(examId);
+                        showToast(result.error || 'Exam scoring mode changed on another device.', 'warning');
+                        await runCloudSync({ reason: 'conflict', showSpin: true });
+                        return;
                     }
-                    const err = await response.json().catch(() => ({}));
-                    throw new Error(err.error || 'Failed to save exam grades.');
+                    if (response.status === 404 && result.code === 'EXAM_NOT_FOUND') {
+                        dirtyGradeEntries.delete(examId);
+                        showToast(result.error || 'Exam was deleted on another device.', 'warning');
+                        await runCloudSync({ reason: 'conflict', showSpin: true });
+                        return;
+                    }
+                    throw new Error(result.error || 'Failed to save exam grades.');
                 }
-                await exportResultsToExcel(examId, true);
+
+                const currentDirty = dirtyGradeEntries.get(examId);
+                if (currentDirty) {
+                    sentSeqs.forEach((seq, pid) => {
+                        if (currentDirty.get(pid)?.dirtySeq === seq) {
+                            currentDirty.delete(pid);
+                        }
+                    });
+                    if (currentDirty.size === 0) {
+                        dirtyGradeEntries.delete(examId);
+                    }
+                }
+
+                if (result.examsEtag) currentExamsEtag = String(result.examsEtag);
+                if (result.grades && typeof result.grades === 'object') {
+                    const mergedExamGrades = { ...result.grades };
+                    const remainingDirty = dirtyGradeEntries.get(examId);
+                    if (remainingDirty) {
+                        remainingDirty.forEach((entry, pid) => {
+                            mergedExamGrades[pid] = { ...entry.record };
+                        });
+                    }
+                    appState.grades[examId] = mergedExamGrades;
+                }
+
+                if (usesLocalWorkbookServer()) {
+                    await exportResultsToExcel(examId, true);
+                }
+
                 lastExamFolderSyncAt = Date.now();
+                lastSuccessfulSyncAt = Date.now();
+                if (dirtyGradeEntries.size === 0 && examGradesSaveTimers.size === 0) {
+                    setSyncUiStatus('synced');
+                }
+                broadcastSyncHint({ type: 'grades-updated', examId });
             })
             .catch(error => {
-                console.error('Unable to save exam grades to folder:', error);
-                showToast(`Failed to save grades to exam folder: ${error.message}`, 'error');
+                if (error.message !== 'Authentication required.') {
+                    console.error('Unable to save exam grades:', error);
+                    setSyncUiStatus('error', error.message);
+                    showToast(`Failed to save grades: ${error.message}`, 'error');
+                }
             });
-    }, 200);
+        return examGradesWriteQueue;
+    }
+
+    if (!usesLocalWorkbookServer()) return Promise.resolve();
+    const latestExam = appState.exams.find(e => e.id === examId);
+    if (!latestExam) return Promise.resolve();
+    const folderName = latestExam.folderName || createExamFolderName(latestExam.title);
+    const payload = JSON.stringify({
+        folderName,
+        exam: latestExam,
+        grades: appState.grades[examId] || {}
+    });
+    examGradesWriteQueue = examGradesWriteQueue
+        .catch(() => undefined)
+        .then(async () => {
+            const response = await authFetch('/api/exam-grades', {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: payload
+            });
+            if (!response.ok) {
+                if (response.status === 404) {
+                    throw new Error('Local server needs restart. Please re-run Buka EvalRank.bat.');
+                }
+                const err = await response.json().catch(() => ({}));
+                throw new Error(err.error || 'Failed to save exam grades.');
+            }
+            await exportResultsToExcel(examId, true);
+            lastExamFolderSyncAt = Date.now();
+            broadcastSyncHint({ type: 'grades-updated', examId });
+        })
+        .catch(error => {
+            console.error('Unable to save exam grades to folder:', error);
+            showToast(`Failed to save grades to exam folder: ${error.message}`, 'error');
+        });
+    return examGradesWriteQueue;
+}
+
+function flushAllPendingGradeSaves(options = {}) {
+    Array.from(examGradesSaveTimers.keys()).forEach(examId => {
+        flushExamGradesSave(examId, options);
+    });
+}
+
+function queueExamGradesSave(exam) {
+    if (!usesSharedServer() || !exam) return;
+    const examId = exam.id;
+    if (examGradesSaveTimers.has(examId)) {
+        clearTimeout(examGradesSaveTimers.get(examId));
+    }
+    const delayMs = usesCloudBlobServer() ? 450 : 250;
+    if (usesRealtimeSyncServer()) setSyncUiStatus('saving', 'Saving...');
+    const timer = setTimeout(() => {
+        flushExamGradesSave(examId, { keepalive: false });
+    }, delayMs);
     examGradesSaveTimers.set(examId, timer);
 }
 
@@ -311,7 +879,7 @@ function createExamFolderName(title) {
 async function createExamFolder(examPayload) {
     const title = typeof examPayload === 'string' ? examPayload : examPayload.title;
     const folderName = createExamFolderName(title);
-    if (usesLocalWorkbookServer()) {
+    if (usesSharedServer()) {
         const body = typeof examPayload === 'string'
             ? { folderName }
             : { ...examPayload, folderName };
@@ -321,7 +889,10 @@ async function createExamFolder(examPayload) {
             body: JSON.stringify(body)
         });
         const result = await response.json();
-        if (!response.ok) throw new Error(result.error || 'Failed to create exam folder.');
+        if (!response.ok) throw new Error(result.error || 'Failed to create exam.');
+        if (result.examsEtag) currentExamsEtag = String(result.examsEtag);
+        markSyncActivity();
+        broadcastSyncHint({ type: 'exam-created', id: result.id });
         return result.folderName;
     }
     try {
@@ -350,7 +921,7 @@ async function ensureExamRootDirectoryHandle() {
 async function renameExamFolder(oldFolderName, updatedExam, examGrades) {
     const newTitle = typeof updatedExam === 'string' ? updatedExam : updatedExam.title;
     const newFolderName = createExamFolderName(newTitle);
-    if (usesLocalWorkbookServer()) {
+    if (usesSharedServer()) {
         const body = typeof updatedExam === 'string'
             ? { oldFolderName, newFolderName }
             : { oldFolderName, newFolderName, ...updatedExam, grades: examGrades || {} };
@@ -361,12 +932,20 @@ async function renameExamFolder(oldFolderName, updatedExam, examGrades) {
         });
         const result = await response.json();
         if (!response.ok) {
-            if (response.status === 404) {
+            if (response.status === 404 && usesLocalWorkbookServer()) {
                 throw new Error('Local server needs restart. Please re-run Buka EvalRank.bat.');
             }
-            throw new Error(result.error || 'Failed to update exam folder.');
+            throw new Error(result.error || 'Failed to update exam.');
         }
-        return { folderName: result.folderName, hasReport: Boolean(result.hasReport) };
+        if (result.examsEtag) currentExamsEtag = String(result.examsEtag);
+        markSyncActivity();
+        broadcastSyncHint({ type: 'exam-updated', folderName: result.folderName });
+        return {
+            folderName: result.folderName,
+            hasReport: Boolean(result.hasReport),
+            exam: result.exam || null,
+            grades: result.grades || null
+        };
     }
     try {
         const rootDir = await ensureExamRootDirectoryHandle();
@@ -376,21 +955,26 @@ async function renameExamFolder(oldFolderName, updatedExam, examGrades) {
     } catch (error) {
         console.warn('Skipping local directory rename in browser mode:', error);
     }
-    return { folderName: newFolderName, hasReport: false };
+    return { folderName: newFolderName, hasReport: false, exam: null, grades: null };
 }
 
-async function deleteExamFolder(folderName) {
-    if (!folderName) return;
-    if (usesLocalWorkbookServer()) {
-        const params = new URLSearchParams({ folderName });
+async function deleteExamFolder(folderName, examId = '') {
+    if (!folderName && !examId) return;
+    if (usesSharedServer()) {
+        const params = new URLSearchParams();
+        if (folderName) params.set('folderName', folderName);
+        if (examId) params.set('id', examId);
         const response = await authFetch(`/api/exam-folders?${params}`, { method: 'DELETE' });
         const result = await response.json();
         if (!response.ok) {
-            if (response.status === 404) {
+            if (response.status === 404 && usesLocalWorkbookServer()) {
                 throw new Error('Local server needs restart. Please re-run Buka EvalRank.bat.');
             }
-            throw new Error(result.error || 'Failed to delete exam folder.');
+            throw new Error(result.error || 'Failed to delete exam.');
         }
+        if (result.examsEtag) currentExamsEtag = String(result.examsEtag);
+        markSyncActivity();
+        broadcastSyncHint({ type: 'exam-deleted', id: examId });
         return;
     }
     try {
@@ -514,7 +1098,7 @@ async function restoreExamDirectory() {
 }
 
 async function connectParticipantWorkbook() {
-    if (usesLocalWorkbookServer()) {
+    if (usesSharedServer()) {
         await refreshParticipantWorkbook();
         return;
     }
@@ -615,19 +1199,20 @@ async function loadParticipantWorkbook(handle, persistChanges) {
     }
 }
 
-async function loadParticipantsFromLocalServer() {
-    const response = await authFetch('/api/participants', { cache: 'no-store' });
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.error || 'Excel server failed to read the workbook.');
+function applyServerParticipantsPayload(result, silent = false) {
     const participants = Array.isArray(result.participants) ? result.participants : null;
     if (!participants) throw new Error('Server returned an invalid participant data format.');
+
     const existingByNrp = new Map(appState.participants.map(participant => [
         String(participant.nrp || '').trim(),
         participant.id
     ]));
+    const usedIds = new Set();
     const normalized = participants.map((participant, index) => {
         const nrp = String(participant.nrp || '').trim();
-        const id = createParticipantId(nrp, index + 1);
+        let id = participant.id ? String(participant.id) : createParticipantId(nrp, index + 1);
+        if (usedIds.has(id)) id = `${id}_${index + 1}`;
+        usedIds.add(id);
         migrateParticipantGrades(existingByNrp.get(nrp), id);
         return {
             id,
@@ -636,14 +1221,48 @@ async function loadParticipantsFromLocalServer() {
             name: String(participant.name || ''),
             position: String(participant.position || ''),
             unit: String(participant.unit || ''),
-            originalOrder: index
+            originalOrder: typeof participant.originalOrder === 'number' ? participant.originalOrder : index
         };
     });
-    appState.participants = sortByRank(normalized);
-    lastSyncedParticipantSnapshot = JSON.stringify(appState.participants);
-    saveState();
-    renderAll();
-    setParticipantWorkbookStatus(`Connected: data_peserta.xlsx (${normalized.length} participants)`, 'connected');
+
+    const sorted = sortByRank(normalized);
+    const prevJson = JSON.stringify(appState.participants);
+    const nextJson = JSON.stringify(sorted);
+
+    if (result.etag) currentParticipantsEtag = String(result.etag);
+    if (result.participantsRevision !== undefined) {
+        currentParticipantsRevision = String(result.participantsRevision);
+    }
+
+    if (silent && prevJson === nextJson && !result.exams) {
+        return;
+    }
+
+    appState.participants = sorted;
+    lastSyncedParticipantSnapshot = nextJson;
+
+    if (result.exams && result.grades) {
+        if (result.examsEtag) currentExamsEtag = String(result.examsEtag);
+        applyRemoteExamsState(result.exams, result.grades, silent);
+    } else {
+        saveState();
+        const activeEl = document.activeElement;
+        const focusedId = activeEl && activeEl.classList?.contains('grade-input') ? activeEl.id : null;
+        renderAll();
+        if (focusedId) {
+            const restored = document.getElementById(focusedId);
+            if (restored) restored.focus();
+        }
+    }
+
+    setParticipantWorkbookStatus(`Connected: data_peserta.xlsx (${sorted.length} participants)`, 'connected');
+}
+
+async function loadParticipantsFromLocalServer(silent = false) {
+    const response = await authFetch('/api/participants', { cache: 'no-store' });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || 'Excel server failed to read the workbook.');
+    applyServerParticipantsPayload(result, silent);
 }
 
 function migrateParticipantGrades(previousId, participantId) {
@@ -658,12 +1277,12 @@ function migrateParticipantGrades(previousId, participantId) {
 }
 
 async function refreshParticipantWorkbook() {
-    if (usesLocalWorkbookServer()) {
+    if (usesSharedServer()) {
         try {
-            await loadParticipantsFromLocalServer();
+            await loadParticipantsFromLocalServer(false);
             showToast('Participants reloaded from data_peserta.xlsx.', 'success');
         } catch (error) {
-            console.error('Unable to reload participants from local workbook server:', error);
+            console.error('Unable to reload participants from workbook server:', error);
             setParticipantWorkbookStatus(`Failed to read Excel: ${error.message}`, 'error');
             showToast(`Failed to read Excel file: ${error.message}`, 'error');
         }
@@ -1295,6 +1914,8 @@ async function switchTab(tabName, options = {}) {
     } else if (resolvedTab === 'ranking') {
         renderRankingTab();
     } else if (resolvedTab === 'participants') {
+        const masterBtn = document.getElementById('downloadLiveWorkbookBtn');
+        if (masterBtn) masterBtn.classList.toggle('hidden', !usesSharedServer());
         renderParticipantsTable();
     }
     lucide.createIcons();
@@ -1429,7 +2050,7 @@ function populateRankingExamFilter() {
     const selectEl = document.getElementById('rankingExamFilter');
     if (!selectEl) return;
     const previousVal = selectEl.value || 'all';
-    selectEl.innerHTML = `<option value="all">All</option>` +
+    selectEl.innerHTML = `<option value="all">All Exams (${appState.exams.length})</option>` +
         appState.exams.map(e => `<option value="${escapeHtml(e.id)}">${escapeHtml(e.title)}</option>`).join('');
     if (previousVal === 'all' || appState.exams.some(e => e.id === previousVal)) {
         selectEl.value = previousVal;
@@ -1453,8 +2074,11 @@ function renderGradingTable() {
         emptyState.classList.add('hidden');
         tbody.innerHTML = `<tr><td colspan="7" class="py-12 px-4 text-center">
             <p class="text-sm font-semibold text-slate-700">No Exams Yet</p>
-            <p class="mt-1 mb-4 text-xs text-slate-500">Create a new exam to start entering participant scores.</p>
-            <button onclick="openCreateExamModal()" class="px-4 py-2 rounded-lg bg-brand-600 text-white text-xs font-semibold hover:bg-brand-700 transition cursor-pointer">Create Exam</button>
+            <p class="mt-1 mb-4 text-xs text-slate-500">Create a new exam or import an exam score sheet (.xlsx) to get started.</p>
+            <div class="inline-flex flex-wrap items-center justify-center gap-2">
+                <button onclick="openCreateExamModal()" class="px-4 py-2 rounded-lg bg-brand-600 text-white text-xs font-semibold hover:bg-brand-700 transition cursor-pointer">Create Exam</button>
+                <button onclick="openImportScoresModal()" class="px-4 py-2 rounded-lg border border-slate-200 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50 transition cursor-pointer">Import Scores</button>
+            </div>
         </td></tr>`;
         return;
     }
@@ -1529,7 +2153,7 @@ function renderGradingTable() {
                         value="${directVal}"
                         oninput="updateDirectScore('${p.id}', this.value, this)"
                         onkeydown="handleGridKeydown(event, this)"
-                        placeholder="0–100"
+                        placeholder="-"
                         class="grade-input grade-input-direct w-24 h-8 text-center text-xs sm:text-sm font-mono font-bold rounded-lg border border-slate-200 bg-white focus:border-brand-600 focus:ring-2 focus:ring-brand-600/15 outline-none transition">
                     <button type="button" id="btn-inc-${p.id}" onclick="adjustDirectScore('${p.id}', 1)" title="Increase by 1"
                         ${directVal !== '' && Number(directVal) >= 100 ? 'disabled' : ''}
@@ -1548,7 +2172,7 @@ function renderGradingTable() {
                         value="${correctVal}"
                         oninput="updateCorrectScore('${p.id}', this.value, this)"
                         onkeydown="handleGridKeydown(event, this)"
-                        placeholder="0"
+                        placeholder="-"
                         class="grade-input grade-input-correct w-20 h-8 text-center text-xs sm:text-sm font-mono font-bold rounded-lg border border-slate-200 bg-white focus:border-brand-600 focus:ring-2 focus:ring-brand-600/15 outline-none transition">
                     <button type="button" id="btn-inc-${p.id}" onclick="adjustCorrectCount('${p.id}', 1)" title="Increase by 1"
                         ${correctVal !== '' && Number(correctVal) >= exam.questionCount ? 'disabled' : ''}
@@ -1609,6 +2233,21 @@ function adjustDirectScore(participantId, delta) {
     updateDirectScore(participantId, nextVal, inputEl);
 }
 
+function recordDirtyGradeEntry(examId, participantId, record) {
+    if (!usesRealtimeSyncServer()) return;
+    gradeDirtySeqCounter++;
+    let examMap = dirtyGradeEntries.get(examId);
+    if (!examMap) {
+        examMap = new Map();
+        dirtyGradeEntries.set(examId, examMap);
+    }
+    examMap.set(participantId, {
+        record: { ...record },
+        dirtySeq: gradeDirtySeqCounter
+    });
+    markSyncActivity();
+}
+
 function setExamGradeField(exam, participantId, field, rawValue, maxAllowed, inputEl, overflowMessage) {
     if (!appState.grades[exam.id]) appState.grades[exam.id] = {};
     if (!appState.grades[exam.id][participantId]) appState.grades[exam.id][participantId] = {};
@@ -1616,6 +2255,7 @@ function setExamGradeField(exam, participantId, field, rawValue, maxAllowed, inp
     const strVal = String(rawValue ?? '').trim();
     if (strVal === '') {
         appState.grades[exam.id][participantId][field] = null;
+        recordDirtyGradeEntry(exam.id, participantId, appState.grades[exam.id][participantId]);
         saveState();
         queueExamGradesSave(exam);
         updateRowDisplayOnly(exam, participantId);
@@ -1627,6 +2267,7 @@ function setExamGradeField(exam, participantId, field, rawValue, maxAllowed, inp
     if (isNaN(parsedVal)) {
         if (inputEl) inputEl.value = '';
         appState.grades[exam.id][participantId][field] = null;
+        recordDirtyGradeEntry(exam.id, participantId, appState.grades[exam.id][participantId]);
         saveState();
         queueExamGradesSave(exam);
         updateRowDisplayOnly(exam, participantId);
@@ -1644,6 +2285,7 @@ function setExamGradeField(exam, participantId, field, rawValue, maxAllowed, inp
     }
 
     appState.grades[exam.id][participantId][field] = parsedVal;
+    recordDirtyGradeEntry(exam.id, participantId, appState.grades[exam.id][participantId]);
     saveState();
     queueExamGradesSave(exam);
     updateRowDisplayOnly(exam, participantId);
@@ -2202,9 +2844,35 @@ function submitImportParticipants(event) {
     processExcelFile(file, selectedMode);
 }
 
-function setupDragAndDrop() {
-    const dropzone = document.getElementById('excelDropzone');
-    if (!dropzone) return;
+async function downloadLiveParticipantWorkbook() {
+    if (!usesSharedServer()) return;
+    try {
+        const res = await authFetch(`/api/protected?resource=data_peserta.xlsx&v=${Date.now()}`, { cache: 'no-store' });
+        if (!res.ok) {
+            const err = await res.json().catch(() => ({}));
+            throw new Error(err.error || 'Failed to download workbook.');
+        }
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = 'data_peserta.xlsx';
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        showToast('Downloaded live data_peserta.xlsx.', 'success');
+    } catch (error) {
+        if (error.message !== 'Authentication required.') {
+            showToast(`Failed to download data_peserta.xlsx: ${error.message}`, 'error');
+        }
+    }
+}
+
+function bindFileDropzone(dropzoneId, onDropFile) {
+    const dropzone = document.getElementById(dropzoneId);
+    if (!dropzone || dropzone.dataset.bound === '1') return;
+    dropzone.dataset.bound = '1';
 
     ['dragenter', 'dragover', 'dragleave', 'drop'].forEach(evtName => {
         dropzone.addEventListener(evtName, e => {
@@ -2218,8 +2886,13 @@ function setupDragAndDrop() {
     dropzone.addEventListener('drop', e => {
         dropzone.classList.remove('border-brand-500', 'bg-brand-50/40');
         const file = e.dataTransfer.files[0];
-        if (file) setSelectedImportFile(file);
+        if (file) onDropFile(file);
     });
+}
+
+function setupDragAndDrop() {
+    bindFileDropzone('excelDropzone', setSelectedImportFile);
+    bindFileDropzone('scoreDropzone', setSelectedScoreImportFile);
 }
 
 function extractExactNrpString(cellObj, fallbackRawVal) {
@@ -2248,7 +2921,7 @@ function processExcelFile(file, importModeOverride) {
     if (!requireParticipantWorkbook()) return;
     const mode = importModeOverride || document.querySelector('input[name="importMode"]:checked')?.value || 'replace';
     const reader = new FileReader();
-    reader.onload = function (e) {
+    reader.onload = async function (e) {
         try {
             const data = new Uint8Array(e.target.result);
             const workbook = XLSX.read(data, { type: 'array', raw: false });
@@ -2373,6 +3046,104 @@ function processExcelFile(file, importModeOverride) {
                 return;
             }
 
+            const exam = getActiveExam();
+            let preparedExamGrades = null;
+            let clampedImportCount = 0;
+
+            if (Object.keys(importedGradesMap).length > 0 && exam) {
+                preparedExamGrades = {};
+                const examMode = getExamScoringMode(exam);
+                const maxQ = Math.max(1, parseInt(exam.questionCount, 10) || 1);
+                const importedIds = new Set(imported.map(p => p.id));
+
+                Object.keys(importedGradesMap).forEach(id => {
+                    if (!importedIds.has(id)) return;
+                    const importedRec = importedGradesMap[id];
+                    if (examMode === 'direct') {
+                        if (importedRec.directScore !== undefined) {
+                            let scoreVal = importedRec.directScore;
+                            if (scoreVal > 100) {
+                                scoreVal = 100;
+                                clampedImportCount++;
+                            }
+                            preparedExamGrades[id] = {
+                                directScore: Math.max(0, formatCleanNumber(scoreVal))
+                            };
+                        }
+                    } else {
+                        let val = importedRec.correctCount;
+                        if (val === undefined && importedRec.wrongCount !== undefined) {
+                            val = Math.max(0, maxQ - importedRec.wrongCount);
+                        }
+                        if (val !== undefined) {
+                            if (val > maxQ) {
+                                val = maxQ;
+                                clampedImportCount++;
+                            }
+                            preparedExamGrades[id] = {
+                                correctCount: Math.max(0, val)
+                            };
+                        }
+                    }
+                });
+            }
+
+            if (usesRealtimeSyncServer()) {
+                setSyncUiStatus('saving', 'Importing...');
+                markSyncActivity();
+                try {
+                    let response;
+                    if (mode === 'replace') {
+                        response = await authFetch('/api/participants', {
+                            method: 'PUT',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({
+                                participants: imported,
+                                examId: exam?.id || null,
+                                examGrades: preparedExamGrades
+                            })
+                        });
+                    } else {
+                        response = await authFetch('/api/participants', {
+                            method: 'PATCH',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({
+                                action: 'merge',
+                                participants: imported,
+                                examId: exam?.id || null,
+                                examGrades: preparedExamGrades
+                            })
+                        });
+                    }
+                    const result = await response.json().catch(() => ({}));
+                    if (!response.ok) throw new Error(result.error || 'Failed to sync imported participants.');
+                    applyServerParticipantsPayload(result, false);
+                    lastSuccessfulSyncAt = Date.now();
+                    setSyncUiStatus('synced');
+                    broadcastSyncHint({ type: 'participants-imported' });
+
+                    if (clampedImportCount > 0 && exam) {
+                        const examMode = getExamScoringMode(exam);
+                        const maxQ = Math.max(1, parseInt(exam.questionCount, 10) || 1);
+                        showToast(examMode === 'direct'
+                            ? `${clampedImportCount} imported scores were capped at 100.`
+                            : `${clampedImportCount} imported scores were capped at ${maxQ} total questions.`, 'warning');
+                    }
+                    if (mode === 'append' && result.skippedDuplicates > 0) {
+                        showToast(`Merged ${result.addedCount} new participants (${result.skippedDuplicates} duplicate IDs skipped).`, 'success');
+                    } else {
+                        const countLabel = mode === 'append' ? (result.addedCount ?? imported.length) : imported.length;
+                        showToast(`Imported ${countLabel} participants to shared Excel workbook.`, 'success');
+                    }
+                } catch (syncErr) {
+                    if (syncErr.message !== 'Authentication required.') {
+                        setSyncUiStatus('error', syncErr.message);
+                        showToast(`Failed to import participants: ${syncErr.message}`, 'error');
+                    }
+                }
+                return;
+            }
+
             let addedCount = 0;
             let skippedDuplicates = 0;
 
@@ -2402,47 +3173,19 @@ function processExcelFile(file, importModeOverride) {
                 addedCount = uniqueNew.length;
             }
 
-            const exam = getActiveExam();
-            if (Object.keys(importedGradesMap).length > 0 && exam) {
+            if (preparedExamGrades && Object.keys(preparedExamGrades).length > 0 && exam) {
                 if (!appState.grades[exam.id]) appState.grades[exam.id] = {};
-                const examMode = getExamScoringMode(exam);
-                const maxQ = Math.max(1, parseInt(exam.questionCount, 10) || 1);
-                let clampedImportCount = 0;
                 const activeIds = new Set(appState.participants.map(p => p.id));
-
-                Object.keys(importedGradesMap).forEach(id => {
+                Object.keys(preparedExamGrades).forEach(id => {
                     if (!activeIds.has(id)) return;
-                    const importedRec = importedGradesMap[id];
-                    if (examMode === 'direct') {
-                        if (importedRec.directScore !== undefined) {
-                            let scoreVal = importedRec.directScore;
-                            if (scoreVal > 100) {
-                                scoreVal = 100;
-                                clampedImportCount++;
-                            }
-                            appState.grades[exam.id][id] = {
-                                ...(appState.grades[exam.id][id] || {}),
-                                directScore: Math.max(0, formatCleanNumber(scoreVal))
-                            };
-                        }
-                    } else {
-                        let val = importedRec.correctCount;
-                        if (val === undefined && importedRec.wrongCount !== undefined) {
-                            val = Math.max(0, maxQ - importedRec.wrongCount);
-                        }
-                        if (val !== undefined) {
-                            if (val > maxQ) {
-                                val = maxQ;
-                                clampedImportCount++;
-                            }
-                            appState.grades[exam.id][id] = {
-                                ...(appState.grades[exam.id][id] || {}),
-                                correctCount: Math.max(0, val)
-                            };
-                        }
-                    }
+                    appState.grades[exam.id][id] = {
+                        ...(appState.grades[exam.id][id] || {}),
+                        ...preparedExamGrades[id]
+                    };
                 });
                 if (clampedImportCount > 0) {
+                    const examMode = getExamScoringMode(exam);
+                    const maxQ = Math.max(1, parseInt(exam.questionCount, 10) || 1);
                     showToast(examMode === 'direct'
                         ? `${clampedImportCount} imported scores were capped at 100.`
                         : `${clampedImportCount} imported scores were capped at ${maxQ} total questions.`, 'warning');
@@ -2466,12 +3209,535 @@ function processExcelFile(file, importModeOverride) {
     reader.readAsArrayBuffer(file);
 }
 
+let selectedScoreImportFile = null;
+
+function normalizeScoreHeaderKey(raw) {
+    return String(raw ?? '')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '');
+}
+
+function parseStrictScoreNumber(rawVal) {
+    if (rawVal === null || rawVal === undefined) return { isEmpty: true, value: null };
+    if (typeof rawVal === 'number') {
+        return Number.isFinite(rawVal)
+            ? { isEmpty: false, value: rawVal }
+            : { isEmpty: false, invalid: true };
+    }
+    const text = String(rawVal).trim();
+    if (text === '' || text === '-') {
+        return { isEmpty: true, value: null };
+    }
+    const normalized = /^-?\d+,\d+$/.test(text) ? text.replace(',', '.') : text;
+    if (!/^-?\d+(?:\.\d+)?$/.test(normalized)) {
+        return { isEmpty: false, invalid: true };
+    }
+    const num = Number(normalized);
+    return Number.isFinite(num)
+        ? { isEmpty: false, value: num }
+        : { isEmpty: false, invalid: true };
+}
+
+function findScoreHeaderIndices(aoa, scoringMode) {
+    const nrpAliases = ['nrp', 'personnel_id', 'nip', 'service_id', 'employee_id', 'nip_nrp_nomor_induk_pegawai', 'id'];
+    const totalQAliases = ['total_question', 'total_questions', 'question_count', 'jumlah_soal', 'total_soal'];
+    const passingAliases = ['passing_score', 'kkm', 'passing', 'passing_score_kkm', 'min_score'];
+    const correctAliases = ['correct_answers', 'correct_answer', 'correct_count', 'correct', 'jumlah_benar', 'benar'];
+    const directAliases = [
+        'score', 'direct_score', 'direct_score_0_100', 'final_score', 'final_score_0_100',
+        'score_0_100', 'exam_score', 'grade', 'marks', 'points', 'point',
+        'skor', 'nilai', 'nilai_akhir', 'nilai_ujian'
+    ];
+
+    const matchIdx = (keys, aliases) => {
+        for (const alias of aliases) {
+            const idx = keys.indexOf(alias);
+            if (idx !== -1) return idx;
+        }
+        return -1;
+    };
+
+    let best = null;
+    let bestHits = -1;
+    const scanLimit = Math.min(30, aoa.length);
+    for (let r = 0; r < scanLimit; r++) {
+        const rowKeys = (aoa[r] || []).map(normalizeScoreHeaderKey);
+        const nrpIdx = matchIdx(rowKeys, nrpAliases);
+        const totalQIdx = matchIdx(rowKeys, totalQAliases);
+        const passingIdx = matchIdx(rowKeys, passingAliases);
+        const correctIdx = matchIdx(rowKeys, correctAliases);
+        const scoreIdx = matchIdx(rowKeys, directAliases);
+
+        const hits = scoringMode === 'questions'
+            ? [nrpIdx, totalQIdx, passingIdx, correctIdx].filter(i => i !== -1).length
+            : [nrpIdx, scoreIdx, passingIdx].filter(i => i !== -1).length;
+
+        if (hits > bestHits) {
+            bestHits = hits;
+            best = { headerRowIdx: r, nrpIdx, totalQIdx, passingIdx, correctIdx, scoreIdx };
+        }
+        if ((scoringMode === 'questions' && hits === 4) || (scoringMode === 'direct' && hits === 3)) {
+            break;
+        }
+    }
+
+    return best || { headerRowIdx: 0, nrpIdx: -1, totalQIdx: -1, passingIdx: -1, correctIdx: -1, scoreIdx: -1 };
+}
+
+/**
+ * Parses and validates a score-only Excel/CSV upload against registered participants by NRP.
+ */
+function parseScoreImportWorkbook(arrayBuffer, scoringMode, participants) {
+    const mode = scoringMode === 'direct' ? 'direct' : 'questions';
+    const data = arrayBuffer instanceof Uint8Array ? arrayBuffer : new Uint8Array(arrayBuffer);
+    const readOpts = { type: 'array', raw: false };
+    const isBinaryOffice = (data[0] === 0x50 && data[1] === 0x4B) || (data[0] === 0xD0 && data[1] === 0xCF);
+    if (!isBinaryOffice && typeof TextDecoder !== 'undefined') {
+        const preview = new TextDecoder().decode(data.slice(0, 512)).split(/\r?\n/)[0] || '';
+        if (preview.includes(';') && !preview.includes(',')) {
+            readOpts.FS = ';';
+        }
+    }
+    const workbook = XLSX.read(data, readOpts);
+    const firstSheetName = workbook.SheetNames[0];
+    const worksheet = workbook.Sheets[firstSheetName];
+    const aoa = XLSX.utils.sheet_to_json(worksheet, { header: 1, defval: '', raw: true });
+
+    if (!aoa || aoa.length === 0) {
+        throw new Error('The uploaded spreadsheet is empty.');
+    }
+
+    const { headerRowIdx, nrpIdx, totalQIdx, passingIdx, correctIdx, scoreIdx } = findScoreHeaderIndices(aoa, mode);
+    const missingCols = [];
+    if (nrpIdx === -1) missingCols.push('nrp');
+    if (mode === 'questions') {
+        if (totalQIdx === -1) missingCols.push('total_question');
+        if (passingIdx === -1) missingCols.push('passing_score');
+        if (correctIdx === -1) missingCols.push('Correct Answers');
+    } else {
+        if (passingIdx === -1) missingCols.push('passing_score');
+        if (scoreIdx === -1) missingCols.push('score');
+    }
+
+    if (missingCols.length > 0) {
+        const modeLabel = mode === 'questions' ? 'Question-Based' : 'Direct Score';
+        const detectedHeaders = (aoa[headerRowIdx] || [])
+            .map(h => String(h ?? '').trim())
+            .filter(Boolean)
+            .slice(0, 8);
+        const foundInfo = detectedHeaders.length > 0
+            ? ` Found on row ${headerRowIdx + 1}: [${detectedHeaders.join(', ')}].`
+            : '';
+        throw new Error(`Missing required column(s) for ${modeLabel} import: ${missingCols.join(', ')}.${foundInfo}`);
+    }
+
+    const participantByNrp = new Map();
+    (participants || []).forEach(p => {
+        const key = String(p.nrp || '').trim();
+        if (key) participantByNrp.set(key, p);
+    });
+
+    const totalQuestionsSet = new Set();
+    const passingScoresSet = new Set();
+    const pendingEntries = [];
+    const unmatchedNrps = [];
+    let matchedRowCount = 0;
+
+    for (let r = headerRowIdx + 1; r < aoa.length; r++) {
+        const row = aoa[r];
+        if (!row || row.every(cell => String(cell ?? '').trim() === '')) continue;
+
+        const nrpCellAddr = XLSX.utils.encode_cell({ r, c: nrpIdx });
+        const nrpVal = extractExactNrpString(worksheet[nrpCellAddr], row[nrpIdx]);
+        if (!nrpVal || ['nrp', 'personnel id'].includes(nrpVal.toLowerCase())) continue;
+
+        const excelRowNum = r + 1;
+        if (mode === 'questions') {
+            const parsedQ = parseStrictScoreNumber(row[totalQIdx]);
+            if (parsedQ.invalid) {
+                throw new Error(`Invalid total_question at row ${excelRowNum}.`);
+            }
+            if (parsedQ.isEmpty) {
+                throw new Error(`Column "total_question" cannot be empty at row ${excelRowNum}.`);
+            }
+            if (!Number.isInteger(parsedQ.value) || parsedQ.value < 1 || parsedQ.value > 500) {
+                throw new Error(`total_question at row ${excelRowNum} must be an integer between 1 and 500.`);
+            }
+            totalQuestionsSet.add(parsedQ.value);
+        }
+
+        const parsedPass = parseStrictScoreNumber(row[passingIdx]);
+        if (parsedPass.invalid) {
+            throw new Error(`Invalid passing_score at row ${excelRowNum}.`);
+        }
+        if (parsedPass.isEmpty) {
+            throw new Error(`Column "passing_score" cannot be empty at row ${excelRowNum}.`);
+        }
+        if (parsedPass.value < 0 || parsedPass.value > 100) {
+            throw new Error(`passing_score at row ${excelRowNum} must be between 0 and 100.`);
+        }
+        passingScoresSet.add(formatCleanNumber(parsedPass.value));
+
+        const valueIdx = mode === 'questions' ? correctIdx : scoreIdx;
+        const valueColLabel = mode === 'questions' ? 'Correct Answers' : 'score';
+        const parsedScore = parseStrictScoreNumber(row[valueIdx]);
+        if (parsedScore.invalid) {
+            throw new Error(`Invalid ${valueColLabel} at row ${excelRowNum}.`);
+        }
+        if (!parsedScore.isEmpty && parsedScore.value < 0) {
+            throw new Error(`${valueColLabel} at row ${excelRowNum} cannot be negative.`);
+        }
+
+        const participant = participantByNrp.get(nrpVal);
+        if (!participant) {
+            unmatchedNrps.push(nrpVal);
+            continue;
+        }
+        matchedRowCount++;
+        if (!parsedScore.isEmpty) {
+            pendingEntries.push({ participantId: participant.id, nrp: nrpVal, value: parsedScore.value });
+        }
+    }
+
+    if (mode === 'questions') {
+        if (totalQuestionsSet.size === 0) {
+            throw new Error('Column "total_question" has no valid value.');
+        }
+        if (totalQuestionsSet.size > 1) {
+            throw new Error(`Inconsistent total_question values (${[...totalQuestionsSet].join(', ')}). All rows must use the same total_question.`);
+        }
+    }
+    if (passingScoresSet.size === 0) {
+        throw new Error('Column "passing_score" cannot be empty.');
+    }
+    if (passingScoresSet.size > 1) {
+        throw new Error(`Inconsistent passing_score values (${[...passingScoresSet].join(', ')}). All rows must use the same passing_score.`);
+    }
+    if (matchedRowCount === 0) {
+        throw new Error('No rows matched any registered Personnel ID (NRP) in Participant Database.');
+    }
+    if (pendingEntries.length === 0) {
+        const colName = mode === 'questions' ? 'Correct Answers' : 'score';
+        throw new Error(`No numeric scores found in column "${colName}" for matched participants.`);
+    }
+
+    const questionCount = mode === 'questions' ? [...totalQuestionsSet][0] : null;
+    const passingScore = [...passingScoresSet][0];
+    const importedGrades = {};
+    let clampedCount = 0;
+
+    pendingEntries.forEach(({ participantId, value }) => {
+        if (mode === 'questions') {
+            let cleanCorrect = formatCleanNumber(value);
+            if (cleanCorrect > questionCount) {
+                cleanCorrect = questionCount;
+                clampedCount++;
+            }
+            importedGrades[participantId] = { correctCount: cleanCorrect };
+        } else {
+            let cleanDirect = formatCleanNumber(value);
+            if (cleanDirect > 100) {
+                cleanDirect = 100;
+                clampedCount++;
+            }
+            importedGrades[participantId] = { directScore: cleanDirect };
+        }
+    });
+
+    return {
+        scoringMode: mode,
+        questionCount,
+        passingScore,
+        importedGrades,
+        importedCount: Object.keys(importedGrades).length,
+        unmatchedNrps,
+        clampedCount
+    };
+}
+
+function updateImportScoreTargetUI(targetValue) {
+    const titleGroup = document.getElementById('importScoreExamTitleGroup');
+    if (titleGroup) {
+        titleGroup.classList.toggle('hidden', targetValue !== 'new');
+    }
+}
+
+function updateImportScoreModeUI(mode) {
+    const container = document.getElementById('importScoresColumnsHint');
+    if (!container) return;
+    const cols = mode === 'direct'
+        ? ['nrp', 'passing_score', 'score']
+        : ['nrp', 'total_question', 'passing_score', 'Correct Answers'];
+    container.innerHTML = cols
+        .map(col => `<span class="px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-700 font-semibold">${escapeHtml(col)}</span>`)
+        .join('');
+}
+
+function setSelectedScoreImportFile(file) {
+    selectedScoreImportFile = file || null;
+    const label = document.getElementById('importScoreSelectedFileName');
+    if (label) {
+        label.textContent = file ? `Selected file: ${file.name}` : 'Select or drop file (.xlsx, .xls, .csv)';
+    }
+}
+
+function handleScoreFileUpload(event) {
+    const file = event.target.files[0];
+    if (file) setSelectedScoreImportFile(file);
+}
+
+function openImportScoresModal() {
+    if (appState.participants.length === 0) {
+        showToast('Register or import participants first before importing scores.', 'warning');
+        return;
+    }
+    bindFileDropzone('scoreDropzone', setSelectedScoreImportFile);
+    selectedScoreImportFile = null;
+    const fileInput = document.getElementById('scoreFileInput');
+    if (fileInput) fileInput.value = '';
+    setSelectedScoreImportFile(null);
+
+    const activeExam = getActiveExam();
+    const activeRadio = document.getElementById('importScoreTargetActiveRadio');
+    const newRadio = document.getElementById('importScoreTargetNewRadio');
+    const activeNameEl = document.getElementById('importScoreActiveExamName');
+    const titleInput = document.getElementById('importScoreExamTitleInput');
+    if (titleInput) titleInput.value = '';
+
+    if (activeExam) {
+        if (activeRadio) {
+            activeRadio.disabled = false;
+            activeRadio.checked = true;
+        }
+        if (activeNameEl) activeNameEl.textContent = activeExam.title;
+        updateImportScoreTargetUI('active');
+    } else {
+        if (activeRadio) activeRadio.disabled = true;
+        if (newRadio) newRadio.checked = true;
+        if (activeNameEl) activeNameEl.textContent = 'No active exam';
+        updateImportScoreTargetUI('new');
+    }
+
+    const defaultMode = activeExam ? getExamScoringMode(activeExam) : 'questions';
+    const modeRadio = document.querySelector(`input[name="importScoreMode"][value="${defaultMode}"]`);
+    if (modeRadio) modeRadio.checked = true;
+    updateImportScoreModeUI(defaultMode);
+
+    const modal = document.getElementById('importScoresModal');
+    if (!modal) return;
+    modal.classList.remove('hidden');
+    modal.classList.add('flex');
+    lucide.createIcons({ root: modal });
+}
+
+function closeImportScoresModal() {
+    const modal = document.getElementById('importScoresModal');
+    if (!modal) return;
+    modal.classList.add('hidden');
+    modal.classList.remove('flex');
+    selectedScoreImportFile = null;
+}
+
+function downloadScoreImportTemplate() {
+    const mode = document.querySelector('input[name="importScoreMode"]:checked')?.value === 'direct' ? 'direct' : 'questions';
+    const activeExam = getActiveExam();
+    const totalQ = activeExam && activeExam.questionCount ? activeExam.questionCount : 44;
+    const passing = activeExam ? getExamPassingScore(activeExam) : 75;
+    const participants = sortByRank(appState.participants);
+    const nrpList = participants.length > 0
+        ? participants.map(p => String(p.nrp || '').trim()).filter(Boolean)
+        : ['531850', '3125104030562829'];
+
+    const rows = nrpList.map((nrp, idx) => (
+        mode === 'questions'
+            ? {
+                nrp,
+                total_question: totalQ,
+                passing_score: passing,
+                'Correct Answers': participants.length > 0 ? '' : (idx === 0 ? 40 : 32)
+            }
+            : {
+                nrp,
+                passing_score: passing,
+                score: participants.length > 0 ? '' : (idx === 0 ? 88 : 70)
+            }
+    ));
+
+    const ws = XLSX.utils.json_to_sheet(rows);
+    for (let r = 1; r <= rows.length; r++) {
+        const addr = `A${r + 1}`;
+        if (ws[addr]) {
+            ws[addr].t = 's';
+            ws[addr].z = '@';
+            ws[addr].v = String(ws[addr].v ?? '');
+        }
+    }
+    ws['!cols'] = mode === 'questions'
+        ? [{ wch: 24 }, { wch: 16 }, { wch: 16 }, { wch: 18 }]
+        : [{ wch: 24 }, { wch: 16 }, { wch: 14 }];
+
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Scores');
+    const fileName = mode === 'questions'
+        ? 'Question_Score_Import_Template.xlsx'
+        : 'Direct_Score_Import_Template.xlsx';
+    XLSX.writeFile(wb, fileName);
+    showToast(`Downloaded ${fileName}.`, 'success');
+}
+
+async function applyParsedExamScoresImport({ parsed, targetMode, examTitle }) {
+    let targetExam = null;
+    if (targetMode === 'new') {
+        const createdAt = new Date().toISOString();
+        const newId = 'exam_' + Date.now();
+        const draftExam = {
+            id: newId,
+            title: examTitle,
+            scoringMode: parsed.scoringMode,
+            questionCount: parsed.questionCount,
+            passingScore: parsed.passingScore,
+            createdAt
+        };
+        const folderName = await createExamFolder(draftExam);
+        if (!folderName) return null;
+        targetExam = { ...draftExam, folderName };
+        appState.exams.push(targetExam);
+        appState.activeExamId = newId;
+        appState.grades[newId] = { ...parsed.importedGrades };
+    } else {
+        const activeExam = getActiveExam();
+        if (!activeExam) {
+            throw new Error('No active exam selected.');
+        }
+        const idx = appState.exams.findIndex(ex => ex.id === activeExam.id);
+        const prevMode = getExamScoringMode(activeExam);
+        const oldFolderName = activeExam.folderName || createExamFolderName(activeExam.title);
+        const configChanged = prevMode !== parsed.scoringMode
+            || activeExam.questionCount !== parsed.questionCount
+            || getExamPassingScore(activeExam) !== parsed.passingScore;
+
+        const existingGrades = { ...(appState.grades[activeExam.id] || {}) };
+        const updatedDraft = {
+            ...activeExam,
+            scoringMode: parsed.scoringMode,
+            questionCount: parsed.questionCount,
+            passingScore: parsed.passingScore
+        };
+
+        let baseGrades = existingGrades;
+        if (configChanged) {
+            const renameRes = await renameExamFolder(oldFolderName, updatedDraft, { ...existingGrades, ...parsed.importedGrades });
+            targetExam = renameRes.exam
+                ? { ...updatedDraft, ...renameRes.exam, folderName: renameRes.folderName }
+                : { ...updatedDraft, folderName: renameRes.folderName };
+            if (renameRes.grades && typeof renameRes.grades === 'object') {
+                baseGrades = { ...renameRes.grades };
+            }
+        } else {
+            targetExam = updatedDraft;
+        }
+        const mergedGrades = { ...baseGrades, ...parsed.importedGrades };
+        if (idx > -1) appState.exams[idx] = targetExam;
+        appState.grades[targetExam.id] = mergedGrades;
+    }
+
+    if (usesRealtimeSyncServer()) {
+        Object.entries(parsed.importedGrades).forEach(([pid, rec]) => {
+            recordDirtyGradeEntry(targetExam.id, pid, rec);
+        });
+        await flushExamGradesSave(targetExam.id);
+    } else if (usesLocalWorkbookServer()) {
+        await flushExamGradesSave(targetExam.id);
+    }
+
+    saveState();
+    renderAll();
+    return targetExam;
+}
+
+async function submitImportScores(event) {
+    event.preventDefault();
+    if (!selectedScoreImportFile) {
+        showToast('Please select an Excel or CSV score file first.', 'warning');
+        return;
+    }
+
+    const file = selectedScoreImportFile;
+    const targetMode = document.querySelector('input[name="importScoreTarget"]:checked')?.value === 'new' ? 'new' : 'active';
+    const scoringMode = document.querySelector('input[name="importScoreMode"]:checked')?.value === 'direct' ? 'direct' : 'questions';
+    const rawTitle = document.getElementById('importScoreExamTitleInput')?.value.trim() || '';
+    const fallbackTitle = file.name.replace(/\.[^.]+$/, '').trim() || 'Imported Exam';
+    const examTitle = rawTitle || fallbackTitle;
+
+    const submitBtn = document.getElementById('importScoresSubmitBtn');
+    if (submitBtn) submitBtn.disabled = true;
+
+    try {
+        const buffer = await file.arrayBuffer();
+        const parsed = parseScoreImportWorkbook(buffer, scoringMode, appState.participants);
+        const targetExam = await applyParsedExamScoresImport({ parsed, targetMode, examTitle });
+        if (!targetExam) return;
+
+        closeImportScoresModal();
+        if (currentActiveTab !== 'grading') {
+            await switchTab('grading');
+        } else {
+            updateBrowserRoute('grading', true);
+        }
+
+        if (parsed.clampedCount > 0) {
+            showToast(
+                parsed.scoringMode === 'questions'
+                    ? `${parsed.clampedCount} imported score(s) exceeded ${parsed.questionCount} questions and were capped.`
+                    : `${parsed.clampedCount} imported score(s) exceeded 100 and were capped.`,
+                'warning'
+            );
+        }
+        const skippedNote = parsed.unmatchedNrps.length > 0
+            ? ` (${parsed.unmatchedNrps.length} unknown NRP row(s) skipped)`
+            : '';
+        showToast(`Imported ${parsed.importedCount} score(s) into "${targetExam.title}"${skippedNote}.`, 'success');
+    } catch (error) {
+        console.error('Score import failed:', error);
+        showToast(error.message || 'Failed to import exam scores.', 'error');
+    } finally {
+        if (submitBtn) submitBtn.disabled = false;
+    }
+}
+
 function deleteParticipant(participantId) {
     if (!requireParticipantWorkbook()) return;
     showConfirm(
         'Delete Participant',
         'This participant and their recorded scores across all exams will be removed. Continue?',
-        () => {
+        async () => {
+            if (usesRealtimeSyncServer()) {
+                setSyncUiStatus('saving', 'Deleting...');
+                markSyncActivity();
+                try {
+                    const response = await authFetch('/api/participants', {
+                        method: 'PATCH',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ action: 'delete', id: participantId })
+                    });
+                    const result = await response.json().catch(() => ({}));
+                    if (!response.ok) throw new Error(result.error || 'Failed to delete participant.');
+                    dirtyGradeEntries.forEach(pMap => pMap.delete(participantId));
+                    applyServerParticipantsPayload(result, false);
+                    lastSuccessfulSyncAt = Date.now();
+                    setSyncUiStatus('synced');
+                    broadcastSyncHint({ type: 'participant-deleted', id: participantId });
+                    showToast('Participant deleted from shared Excel workbook.', 'success');
+                } catch (error) {
+                    if (error.message !== 'Authentication required.') {
+                        setSyncUiStatus('error', error.message);
+                        showToast(`Failed to delete participant: ${error.message}`, 'error');
+                    }
+                }
+                return;
+            }
             appState.participants = appState.participants.filter(p => p.id !== participantId);
             Object.keys(appState.grades).forEach(examId => {
                 if (appState.grades[examId]) delete appState.grades[examId][participantId];
@@ -2492,7 +3758,32 @@ function confirmClearParticipantsOnly() {
     showConfirm(
         'Clear Participant Roster',
         'All registered participants and their scores will be cleared while keeping your exams intact. Continue?',
-        () => {
+        async () => {
+            if (usesRealtimeSyncServer()) {
+                setSyncUiStatus('saving', 'Clearing...');
+                markSyncActivity();
+                try {
+                    const response = await authFetch('/api/participants', {
+                        method: 'PUT',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ participants: [], clearAllGrades: true })
+                    });
+                    const result = await response.json().catch(() => ({}));
+                    if (!response.ok) throw new Error(result.error || 'Failed to clear participants.');
+                    dirtyGradeEntries.clear();
+                    applyServerParticipantsPayload(result, false);
+                    lastSuccessfulSyncAt = Date.now();
+                    setSyncUiStatus('synced');
+                    broadcastSyncHint({ type: 'participants-cleared' });
+                    showToast('Participant roster cleared across devices.', 'success');
+                } catch (error) {
+                    if (error.message !== 'Authentication required.') {
+                        setSyncUiStatus('error', error.message);
+                        showToast(`Failed to clear participants: ${error.message}`, 'error');
+                    }
+                }
+                return;
+            }
             appState.participants = [];
             Object.keys(appState.grades).forEach(examId => {
                 appState.grades[examId] = {};
@@ -2507,121 +3798,644 @@ function confirmClearParticipantsOnly() {
 // =========================================================================
 // 8. EXCEL REPORT EXPORT (.XLSX WITH SEPARATED POSITION & TEXT-SAFE NRP)
 // =========================================================================
-async function exportLeaderboardToExcel() {
-    const selectedExamFilter = document.getElementById('rankingExamFilter')?.value || 'all';
-    if (selectedExamFilter === 'all') {
-        await exportOverallResultsToExcel();
-    } else {
-        await exportResultsToExcel(selectedExamFilter);
-    }
+function sanitizeExportSlug(raw, fallback = 'Report') {
+    const cleaned = String(raw || '')
+        .replace(/[<>:"/\\|?*\x00-\x1F]/g, '')
+        .trim()
+        .replace(/\s+/g, '_')
+        .replace(/[. ]+$/g, '');
+    return cleaned || fallback;
 }
 
-async function exportOverallResultsToExcel() {
-    if (appState.exams.length === 0) {
-        showToast('No exams available to export.', 'warning');
-        return;
+function getRankingExportFilters() {
+    const unitFilter = document.getElementById('rankingSatradFilter')?.value || 'all';
+    const searchQuery = (document.getElementById('rankingSearchInput')?.value || '').trim();
+    return { unitFilter, searchQuery };
+}
+
+function filterRankedListForExport(list, { unitFilter, searchQuery }) {
+    const queryLower = (searchQuery || '').toLowerCase();
+    return list.filter(item => {
+        if (unitFilter !== 'all' && (item.unit || '').trim() !== unitFilter) {
+            return false;
+        }
+        if (queryLower) {
+            const matchText =
+                (item.name || '').toLowerCase().includes(queryLower) ||
+                (item.nrp || '').toLowerCase().includes(queryLower) ||
+                (item.rank || '').toLowerCase().includes(queryLower) ||
+                (item.position || '').toLowerCase().includes(queryLower) ||
+                (item.unit || '').toLowerCase().includes(queryLower);
+            if (!matchText) return false;
+        }
+        return true;
+    });
+}
+
+const REPORT_STYLE_DEFS = {
+    default: { font: 'base', fill: 'none', border: 'none', h: 'left', v: 'center' },
+    banner: { font: 'banner', fill: 'bannerNavy', border: 'banner', h: 'left', v: 'center', indent: 1 },
+    summaryLabel: { font: 'label', fill: 'labelSlate', border: 'thinSlate', h: 'left', v: 'center', indent: 1 },
+    summaryValue: { font: 'base', fill: 'white', border: 'thinSlate', h: 'left', v: 'center', wrap: true, indent: 1 },
+    summaryValueAlt: { font: 'base', fill: 'zebra', border: 'thinSlate', h: 'left', v: 'center', wrap: true, indent: 1 },
+    summaryValueMetric: { font: 'baseBold', fill: 'summaryMetric', border: 'thinSlate', h: 'left', v: 'center', numFmtId: 2, indent: 1 },
+    summaryValueAccent: { font: 'accentBold', fill: 'accentBg', border: 'thinSlate', h: 'left', v: 'center', wrap: true, indent: 1 },
+    summaryValuePass: { font: 'passBold', fill: 'passBg', border: 'thinSlate', h: 'left', v: 'center', indent: 1 },
+    summaryValueFail: { font: 'failBold', fill: 'failBg', border: 'thinSlate', h: 'left', v: 'center', indent: 1 },
+    tableHeaderCenter: { font: 'header', fill: 'headerNavy', border: 'header', h: 'center', v: 'center' },
+    tableHeaderCenterWrap: { font: 'header', fill: 'headerNavy', border: 'header', h: 'center', v: 'center', wrap: true },
+    tableHeaderLeft: { font: 'header', fill: 'headerNavy', border: 'header', h: 'left', v: 'center', indent: 1 },
+    dataCenter: { font: 'base', fill: 'white', border: 'thinSlate', h: 'center', v: 'center' },
+    dataCenterAlt: { font: 'base', fill: 'zebra', border: 'thinSlate', h: 'center', v: 'center' },
+    dataLeft: { font: 'unit', fill: 'white', border: 'thinSlate', h: 'left', v: 'center', wrap: true, indent: 1 },
+    dataLeftAlt: { font: 'unit', fill: 'zebra', border: 'thinSlate', h: 'left', v: 'center', wrap: true, indent: 1 },
+    dataName: { font: 'baseBold', fill: 'white', border: 'thinSlate', h: 'left', v: 'center', wrap: true, indent: 1 },
+    dataNameAlt: { font: 'baseBold', fill: 'zebra', border: 'thinSlate', h: 'left', v: 'center', wrap: true, indent: 1 },
+    dataId: { font: 'unit', fill: 'white', border: 'thinSlate', h: 'center', v: 'center', numFmtId: 49 },
+    dataIdAlt: { font: 'unit', fill: 'zebra', border: 'thinSlate', h: 'center', v: 'center', numFmtId: 49 },
+    dataTextCenter: { font: 'base', fill: 'white', border: 'thinSlate', h: 'center', v: 'center', numFmtId: 49 },
+    dataTextCenterAlt: { font: 'base', fill: 'zebra', border: 'thinSlate', h: 'center', v: 'center', numFmtId: 49 },
+    dataMuted: { font: 'muted', fill: 'white', border: 'thinSlate', h: 'center', v: 'center' },
+    dataMutedAlt: { font: 'muted', fill: 'zebra', border: 'thinSlate', h: 'center', v: 'center' },
+    rankGold: { font: 'goldBold', fill: 'goldBg', border: 'rankGold', h: 'center', v: 'center' },
+    rankSilver: { font: 'silverBold', fill: 'silverBg', border: 'thinSlate', h: 'center', v: 'center' },
+    rankBronze: { font: 'bronzeBold', fill: 'bronzeBg', border: 'thinSlate', h: 'center', v: 'center' },
+    rankRegular: { font: 'baseBold', fill: 'white', border: 'thinSlate', h: 'center', v: 'center' },
+    rankRegularAlt: { font: 'baseBold', fill: 'zebra', border: 'thinSlate', h: 'center', v: 'center' },
+    scorePass: { font: 'passBold', fill: 'passBg', border: 'thinSlate', h: 'center', v: 'center' },
+    scoreFail: { font: 'failBold', fill: 'failBg', border: 'thinSlate', h: 'center', v: 'center' },
+    subScorePass: { font: 'passBold', fill: 'subPassBg', border: 'thinSlate', h: 'center', v: 'center' },
+    subScoreFail: { font: 'failBold', fill: 'subFailBg', border: 'thinSlate', h: 'center', v: 'center' },
+    passingRef: { font: 'accentBold', fill: 'accentBg', border: 'thinSlate', h: 'center', v: 'center' },
+    statusPassed: { font: 'passBold', fill: 'passBg', border: 'thinSlate', h: 'center', v: 'center' },
+    statusFailed: { font: 'failBold', fill: 'failBg', border: 'thinSlate', h: 'center', v: 'center' },
+    statusPending: { font: 'pendingBold', fill: 'pendingBg', border: 'thinSlate', h: 'center', v: 'center' }
+};
+
+function escapeXmlContent(value) {
+    return String(value ?? '')
+        .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+}
+
+function escapeXmlText(value) {
+    return escapeXmlContent(value)
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&apos;');
+}
+
+function encodeExcelCol(colIdx) {
+    let col = colIdx + 1;
+    let label = '';
+    while (col > 0) {
+        const rem = (col - 1) % 26;
+        label = String.fromCharCode(65 + rem) + label;
+        col = Math.floor((col - 1) / 26);
     }
-    const rankedList = computeOverallRankedList();
-    const gradedList = rankedList.filter(r => r.isGraded);
-    if (rankedList.length === 0) {
-        showToast('No participant data available to export.', 'warning');
-        return;
-    }
+    return label;
+}
 
-    const scores = gradedList.map(r => r.finalScore);
-    const passedCount = gradedList.filter(r => r.isPassed).length;
-    const failedCount = gradedList.length - passedCount;
-    const avgScore = gradedList.length > 0
-        ? (scores.reduce((acc, s) => acc + s, 0) / gradedList.length).toFixed(2)
-        : '0.00';
-    const highestScore = gradedList.length > 0 ? Math.max(...scores).toFixed(2) : '0.00';
+/**
+ * Generates OOXML xl/styles.xml XML and returns the style-name -> xf index map.
+ */
+function buildReportStylesRegistry() {
+    const fontDefs = {
+        base: '<font><sz val="10"/><color rgb="FF1E293B"/><name val="Calibri"/><family val="2"/></font>',
+        baseBold: '<font><b/><sz val="10"/><color rgb="FF0F172A"/><name val="Calibri"/><family val="2"/></font>',
+        banner: '<font><b/><sz val="14"/><color rgb="FFFFFFFF"/><name val="Calibri"/><family val="2"/></font>',
+        header: '<font><b/><sz val="10"/><color rgb="FFFFFFFF"/><name val="Calibri"/><family val="2"/></font>',
+        label: '<font><b/><sz val="10"/><color rgb="FF1E293B"/><name val="Calibri"/><family val="2"/></font>',
+        unit: '<font><sz val="10"/><color rgb="FF334155"/><name val="Calibri"/><family val="2"/></font>',
+        muted: '<font><sz val="10"/><color rgb="FF94A3B8"/><name val="Calibri"/><family val="2"/></font>',
+        passBold: '<font><b/><sz val="10"/><color rgb="FF166534"/><name val="Calibri"/><family val="2"/></font>',
+        failBold: '<font><b/><sz val="10"/><color rgb="FF9F1239"/><name val="Calibri"/><family val="2"/></font>',
+        accentBold: '<font><b/><sz val="10"/><color rgb="FF1D4ED8"/><name val="Calibri"/><family val="2"/></font>',
+        pendingBold: '<font><b/><sz val="10"/><color rgb="FF64748B"/><name val="Calibri"/><family val="2"/></font>',
+        goldBold: '<font><b/><sz val="10"/><color rgb="FF92400E"/><name val="Calibri"/><family val="2"/></font>',
+        silverBold: '<font><b/><sz val="10"/><color rgb="FF334155"/><name val="Calibri"/><family val="2"/></font>',
+        bronzeBold: '<font><b/><sz val="10"/><color rgb="FF9A3412"/><name val="Calibri"/><family val="2"/></font>'
+    };
+    const fillHexes = {
+        none: null,
+        white: 'FFFFFFFF',
+        zebra: 'FFF8FAFC',
+        bannerNavy: 'FF1B365D',
+        headerNavy: 'FF1E3A5F',
+        labelSlate: 'FFE2E8F0',
+        summaryMetric: 'FFF1F5F9',
+        passBg: 'FFDCFCE7',
+        failBg: 'FFFFE4E6',
+        subPassBg: 'FFF0FDF4',
+        subFailBg: 'FFFFF1F2',
+        accentBg: 'FFEFF6FF',
+        pendingBg: 'FFF1F5F9',
+        goldBg: 'FFFEF3C7',
+        silverBg: 'FFE2E8F0',
+        bronzeBg: 'FFFFEDD5'
+    };
+    const makeGridBorder = (rgb, bottomStyle = 'thin', bottomRgb = rgb) => (
+        `<border>` +
+        `<left style="thin"><color rgb="${rgb}"/></left>` +
+        `<right style="thin"><color rgb="${rgb}"/></right>` +
+        `<top style="thin"><color rgb="${rgb}"/></top>` +
+        `<bottom style="${bottomStyle}"><color rgb="${bottomRgb}"/></bottom>` +
+        `<diagonal/></border>`
+    );
+    const borderDefs = {
+        none: '<border><left/><right/><top/><bottom/><diagonal/></border>',
+        thinSlate: makeGridBorder('FFCBD5E1'),
+        banner: makeGridBorder('FF0F172A', 'medium', 'FF0F172A'),
+        header: makeGridBorder('FF334155', 'medium', 'FF0F172A'),
+        rankGold: makeGridBorder('FFF59E0B')
+    };
 
-    const wb = XLSX.utils.book_new();
-    const wsData = [];
-    wsData.push(['PRELIMINARY ASSESSMENT — OVERALL ASSESSMENT REPORT']);
-    wsData.push(['Scope', `All Exams (${appState.exams.length})`]);
-    wsData.push(['Total Participants', rankedList.length]);
-    wsData.push(['Evaluated Count', gradedList.length]);
-    wsData.push(['Passed Count', passedCount]);
-    wsData.push(['Failed Count', failedCount]);
-    wsData.push(['Overall Average', Number(avgScore)]);
-    wsData.push(['Highest Average', Number(highestScore)]);
-    wsData.push(['Export Timestamp', new Date().toLocaleString('en-US')]);
-    wsData.push([]);
-
-    const tableHeader = [
-        'Rank #',
-        'Personnel ID',
-        'Military Rank',
-        'Full Name',
-        'Unit',
-        ...appState.exams.map(e => e.title),
-        'Exams Graded',
-        'Average (0-100)',
-        'Status'
-    ];
-    wsData.push(tableHeader);
-    const startDataRowIdx = wsData.length;
-
-    rankedList.forEach(item => {
-        wsData.push([
-            item.rankNumber !== null ? item.rankNumber : '-',
-            String(item.nrp || '-'),
-            item.rank || '-',
-            item.name,
-            item.unit || '-',
-            ...appState.exams.map(e => {
-                const res = item.perExamScores[e.id];
-                return res && res.isGraded ? res.finalScore : '-';
-            }),
-            item.detailText,
-            item.isGraded ? item.finalScore : 0,
-            item.status
-        ]);
+    const fonts = [fontDefs.base];
+    const fontIdx = { base: 0 };
+    Object.entries(fontDefs).forEach(([key, xml]) => {
+        if (key !== 'base') {
+            fontIdx[key] = fonts.length;
+            fonts.push(xml);
+        }
     });
 
-    const ws = XLSX.utils.aoa_to_sheet(wsData);
-    for (let i = 0; i < rankedList.length; i++) {
-        const nrpCellAddr = XLSX.utils.encode_cell({ r: startDataRowIdx + i, c: 1 });
-        if (ws[nrpCellAddr]) {
-            ws[nrpCellAddr].t = 's';
-            ws[nrpCellAddr].z = '@';
-            ws[nrpCellAddr].v = String(rankedList[i].nrp || '-');
-        }
-    }
-    ws['!cols'] = [
-        { wch: 10 },
-        { wch: 24 },
-        { wch: 16 },
-        { wch: 32 },
-        { wch: 24 },
-        ...appState.exams.map(() => ({ wch: 18 })),
-        { wch: 14 },
-        { wch: 18 },
-        { wch: 12 }
+    // OOXML requires fill 0 = none and fill 1 = gray125 before custom fills
+    const fills = [
+        '<fill><patternFill patternType="none"/></fill>',
+        '<fill><patternFill patternType="gray125"/></fill>'
     ];
+    const fillIdx = { none: 0 };
+    Object.entries(fillHexes).forEach(([key, hex]) => {
+        if (!hex) return;
+        fillIdx[key] = fills.length;
+        fills.push(`<fill><patternFill patternType="solid"><fgColor rgb="${hex}"/><bgColor indexed="64"/></patternFill></fill>`);
+    });
 
-    XLSX.utils.book_append_sheet(wb, ws, 'Overall Leaderboard');
-    XLSX.writeFile(wb, 'overall_exam_results.xlsx');
-    showToast('Excel report overall_exam_results.xlsx downloaded.', 'success');
+    const borders = [borderDefs.none];
+    const borderIdx = { none: 0 };
+    Object.entries(borderDefs).forEach(([key, xml]) => {
+        if (key !== 'none') {
+            borderIdx[key] = borders.length;
+            borders.push(xml);
+        }
+    });
+
+    const xfs = [];
+    const styleMap = {};
+    Object.entries(REPORT_STYLE_DEFS).forEach(([name, def]) => {
+        const numFmt = def.numFmtId || 0;
+        const fId = fontIdx[def.font] ?? 0;
+        const flId = fillIdx[def.fill] ?? 0;
+        const bId = borderIdx[def.border] ?? 0;
+        const alignAttrs = [];
+        if (def.h) alignAttrs.push(`horizontal="${def.h}"`);
+        if (def.v) alignAttrs.push(`vertical="${def.v}"`);
+        if (def.wrap) alignAttrs.push('wrapText="1"');
+        if (def.indent && (def.h === 'left' || def.h === 'right')) alignAttrs.push(`indent="${def.indent}"`);
+
+        const xfAttrs = [
+            `numFmtId="${numFmt}"`,
+            `fontId="${fId}"`,
+            `fillId="${flId}"`,
+            `borderId="${bId}"`,
+            'xfId="0"'
+        ];
+        if (numFmt) xfAttrs.push('applyNumberFormat="1"');
+        if (fId) xfAttrs.push('applyFont="1"');
+        if (flId) xfAttrs.push('applyFill="1"');
+        if (bId) xfAttrs.push('applyBorder="1"');
+        if (alignAttrs.length > 0) xfAttrs.push('applyAlignment="1"');
+
+        styleMap[name] = xfs.length;
+        xfs.push(alignAttrs.length > 0
+            ? `<xf ${xfAttrs.join(' ')}><alignment ${alignAttrs.join(' ')}/></xf>`
+            : `<xf ${xfAttrs.join(' ')}/>`
+        );
+    });
+
+    const xml =
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+        `<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
+        `<fonts count="${fonts.length}">${fonts.join('')}</fonts>` +
+        `<fills count="${fills.length}">${fills.join('')}</fills>` +
+        `<borders count="${borders.length}">${borders.join('')}</borders>` +
+        `<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>` +
+        `<cellXfs count="${xfs.length}">${xfs.join('')}</cellXfs>` +
+        `<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>` +
+        `</styleSheet>`;
+
+    return { xml, styleMap };
 }
 
-async function exportResultsToExcel(targetExamId, silent = false) {
-    const exam = targetExamId
-        ? (appState.exams.find(e => e.id === targetExamId) || getActiveExam())
-        : getActiveExam();
-    if (!exam) {
-        if (!silent) showToast('Create or select an exam before exporting results.', 'warning');
-        return;
+function serializeSheetCellXml(rowNum, colIdx, cellSpec, styleMap, internString) {
+    const ref = `${encodeExcelCol(colIdx)}${rowNum}`;
+    const styleIdx = styleMap[cellSpec?.style] ?? 0;
+    const val = cellSpec?.value;
+    const formula = cellSpec?.formula ? String(cellSpec.formula).replace(/^=/, '') : '';
+
+    if (formula) {
+        const formulaXml = `<f>${escapeXmlContent(formula)}</f>`;
+        if (val === null || val === undefined || val === '') {
+            return `<c r="${ref}" s="${styleIdx}">${formulaXml}</c>`;
+        }
+        const isNumeric = cellSpec?.type === 'number'
+            || (cellSpec?.type !== 'string' && typeof val === 'number' && Number.isFinite(val));
+        if (isNumeric) {
+            return `<c r="${ref}" s="${styleIdx}">${formulaXml}<v>${val}</v></c>`;
+        }
+        return `<c r="${ref}" t="str" s="${styleIdx}">${formulaXml}<v>${escapeXmlContent(String(val))}</v></c>`;
     }
-    const rankedList = computeRankedList(exam);
+
+    if (val === null || val === undefined || val === '') {
+        return `<c r="${ref}" s="${styleIdx}"/>`;
+    }
+
+    const isNumeric = cellSpec?.type === 'number'
+        || (cellSpec?.type !== 'string' && typeof val === 'number' && Number.isFinite(val));
+    if (isNumeric) {
+        return `<c r="${ref}" s="${styleIdx}"><v>${val}</v></c>`;
+    }
+
+    const text = String(val);
+    if (typeof internString === 'function') {
+        return `<c r="${ref}" t="s" s="${styleIdx}"><v>${internString(text)}</v></c>`;
+    }
+    const spaceAttr = /^\s|\s$/.test(text) ? ' xml:space="preserve"' : '';
+    return `<c r="${ref}" t="inlineStr" s="${styleIdx}"><is><t${spaceAttr}>${escapeXmlContent(text)}</t></is></c>`;
+}
+
+function buildSharedStringsXml(strings, totalCount) {
+    const itemsXml = strings.map(str => {
+        const spaceAttr = /^\s|\s$/.test(str) ? ' xml:space="preserve"' : '';
+        return `<si><t${spaceAttr}>${escapeXmlContent(str)}</t></si>`;
+    }).join('');
+    return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+        `<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="${totalCount}" uniqueCount="${strings.length}">` +
+        `${itemsXml}</sst>`;
+}
+
+function allocateExcelSheetName(rawTitle, usedLowerNames) {
+    const cleaned = String(rawTitle ?? '')
+        .replace(/[:\\/?*\[\]]/g, ' ')
+        .replace(/^'+|'+$/g, '')
+        .replace(/\s+/g, ' ')
+        .trim() || 'Sheet';
+    let candidate = cleaned.slice(0, 31).replace(/'+$/g, '').trim() || 'Sheet';
+    let suffixNum = 2;
+    while (usedLowerNames.has(candidate.toLowerCase())) {
+        const suffix = ` (${suffixNum++})`;
+        const maxBase = Math.max(1, 31 - suffix.length);
+        candidate = `${cleaned.slice(0, maxBase).trim()}${suffix}`;
+    }
+    usedLowerNames.add(candidate.toLowerCase());
+    return candidate;
+}
+
+function computeSheetCoordinates(summaryCount, dataCount) {
+    const headerRowNum = summaryCount + 3;
+    const firstDataRow = headerRowNum + 1;
+    const lastDataRow = headerRowNum + dataCount;
+    return { headerRowNum, firstDataRow, lastDataRow };
+}
+
+function makeReportLeadingColumns() {
+    return [
+        { title: 'Rank #', headerStyle: 'tableHeaderCenter', minWch: 24, maxWch: 26 },
+        { title: 'Personnel ID', headerStyle: 'tableHeaderCenter', minWch: 20, maxWch: 25 },
+        { title: 'Military Rank', headerStyle: 'tableHeaderCenter', minWch: 18, maxWch: 24 },
+        { title: 'Full Name', headerStyle: 'tableHeaderLeft', minWch: 28, maxWch: 40 },
+        { title: 'Unit', headerStyle: 'tableHeaderLeft', minWch: 18, maxWch: 30 }
+    ];
+}
+
+function prepareReportSheetLayout(spec) {
+    const colCount = spec.tableColumns.length;
+    const lastColLetter = encodeExcelCol(colCount - 1);
+    const rows = [];
+    const mergeRanges = [];
+
+    // Row 1: Executive Title Banner (merged across full table width)
+    const bannerCells = [{ value: spec.bannerTitle, style: 'banner', type: 'string' }];
+    for (let c = 1; c < colCount; c++) {
+        bannerCells.push({ value: '', style: 'banner' });
+    }
+    rows.push({ height: 30, cells: bannerCells });
+    if (colCount > 1) {
+        mergeRanges.push(`A1:${lastColLetter}1`);
+    }
+
+    // Rows 2..N: Executive Summary Key-Value Card (Col A label + Col B..D merged value for disk parser compatibility)
+    const summaryMergeEndCol = Math.min(3, colCount - 1);
+    const summaryMergeEndLetter = encodeExcelCol(summaryMergeEndCol);
+    let neutralSummaryIdx = 0;
+    spec.summaryEntries.forEach(([label, value, customStyle, valueType, formula]) => {
+        const rowNum = rows.length + 1;
+        let valStyle = customStyle;
+        if (!valStyle) {
+            valStyle = neutralSummaryIdx % 2 === 0 ? 'summaryValue' : 'summaryValueAlt';
+            neutralSummaryIdx += 1;
+        }
+        const valueText = value === null || value === undefined ? '' : String(value);
+        const estimatedLines = Math.max(1, Math.ceil(valueText.length / 66));
+        const rowCells = [
+            { value: label, style: 'summaryLabel', type: 'string' },
+            { value, style: valStyle, type: valueType, ...(formula ? { formula } : {}) }
+        ];
+        for (let c = 2; c <= summaryMergeEndCol; c++) {
+            rowCells.push({ value: '', style: valStyle });
+        }
+        rows.push({ height: Math.min(64, Math.max(20, estimatedLines * 15 + 5)), cells: rowCells });
+        if (summaryMergeEndCol >= 2) {
+            mergeRanges.push(`B${rowNum}:${summaryMergeEndLetter}${rowNum}`);
+        }
+    });
+
+    // Dynamic column widths with extra clearance so AutoFilter dropdown arrows never overlap column titles
+    const colWidths = spec.tableColumns.map((col, c) => {
+        let maxLen = String(col.title || '').length + 6;
+        spec.dataRows.forEach(rowCells => {
+            const txt = String(rowCells[c]?.value ?? '');
+            if (txt.length + 4 > maxLen) maxLen = txt.length + 4;
+        });
+        if (c === 0) {
+            spec.summaryEntries.forEach(([lbl]) => {
+                const len = String(lbl || '').length + 4;
+                if (len > maxLen) maxLen = len;
+            });
+        }
+        const minW = col.minWch || 14;
+        const maxW = col.maxWch || 40;
+        return Math.min(maxW, Math.max(minW, maxLen));
+    });
+
+    // Visual spacer row
+    rows.push({ height: 10, cells: [] });
+
+    // Table Header Row (avoid wrapText when column already clears AutoFilter icon to prevent Protected View repaint flicker)
+    const headerRowNum = rows.length + 1;
+    const headerCells = spec.tableColumns.map((col, c) => {
+        const baseStyle = col.headerStyle || 'tableHeaderCenter';
+        const needsWrap = String(col.title || '').length > colWidths[c] - 5;
+        return {
+            value: col.title,
+            style: needsWrap && baseStyle === 'tableHeaderCenter' ? 'tableHeaderCenterWrap' : baseStyle,
+            type: 'string'
+        };
+    });
+    rows.push({ height: 34, cells: headerCells });
+
+    // Data Rows
+    const startDataRowIdx = rows.length;
+    spec.dataRows.forEach(rowCells => {
+        const longestText = rowCells.reduce((maxLen, cell) => {
+            if (cell?.style?.startsWith('dataName') || cell?.style?.startsWith('dataLeft')) {
+                return Math.max(maxLen, String(cell?.value ?? '').length);
+            }
+            return maxLen;
+        }, 0);
+        const height = longestText > 34 ? 30 : 22;
+        rows.push({ height, cells: rowCells });
+    });
+
+    return {
+        rows,
+        mergeRanges,
+        colWidths,
+        headerRowNum,
+        startDataRowIdx,
+        lastColLetter,
+        hasDataRows: spec.dataRows.length > 0
+    };
+}
+
+/**
+ * Packages a single- or multi-sheet styled .xlsx report via fflate, falling back to SheetJS if fflate is unavailable.
+ */
+function buildStyledReportWorkbookBytes(specsInput) {
+    const rawSpecs = (Array.isArray(specsInput) ? specsInput : [specsInput]).filter(Boolean);
+    const usedSheetNames = new Set();
+    const sheetSpecs = rawSpecs.map(spec => ({
+        spec,
+        safeSheetName: allocateExcelSheetName(spec.sheetName || 'Report', usedSheetNames),
+        layout: prepareReportSheetLayout(spec)
+    }));
+
+    const fflateApi = (typeof fflate !== 'undefined' && fflate && typeof fflate.zipSync === 'function')
+        ? fflate
+        : null;
+
+    if (!fflateApi) {
+        const wb = XLSX.utils.book_new();
+        sheetSpecs.forEach(({ safeSheetName, spec, layout }) => {
+            const aoa = layout.rows.map(row => row.cells.map(cell => (cell ? cell.value : '')));
+            const ws = XLSX.utils.aoa_to_sheet(aoa);
+            layout.rows.forEach((row, rIdx) => {
+                row.cells.forEach((cell, cIdx) => {
+                    if (!cell?.formula) return;
+                    const addr = XLSX.utils.encode_cell({ r: rIdx, c: cIdx });
+                    if (ws[addr]) ws[addr].f = cell.formula;
+                });
+            });
+            for (let i = 0; i < spec.dataRows.length; i++) {
+                const addr = XLSX.utils.encode_cell({ r: layout.startDataRowIdx + i, c: 1 });
+                if (ws[addr]) {
+                    ws[addr].t = 's';
+                    ws[addr].z = '@';
+                    ws[addr].v = String(spec.dataRows[i][1]?.value ?? '-');
+                }
+            }
+            ws['!cols'] = layout.colWidths.map(wch => ({ wch }));
+            if (typeof XLSX.utils.decode_range === 'function') {
+                ws['!merges'] = layout.mergeRanges.map(ref => XLSX.utils.decode_range(ref));
+            }
+            XLSX.utils.book_append_sheet(wb, ws, safeSheetName);
+        });
+        return new Uint8Array(XLSX.write(wb, { bookType: 'xlsx', type: 'array' }));
+    }
+
+    const { xml: stylesXml, styleMap } = buildReportStylesRegistry();
+    const toUtf8 = str => (typeof TextEncoder !== 'undefined'
+        ? new TextEncoder().encode(str)
+        : fflateApi.strToU8(str));
+
+    const sharedStrings = [];
+    const sharedStringIndex = new Map();
+    let sharedStringRefCount = 0;
+    const internString = str => {
+        sharedStringRefCount += 1;
+        if (sharedStringIndex.has(str)) return sharedStringIndex.get(str);
+        const idx = sharedStrings.length;
+        sharedStrings.push(str);
+        sharedStringIndex.set(str, idx);
+        return idx;
+    };
+
+    const zipEntries = {
+        'xl/styles.xml': toUtf8(stylesXml)
+    };
+    const contentTypeOverrides = [
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>',
+        '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>',
+        '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>'
+    ];
+    const sheetTagsXml = [];
+    const workbookRelTagsXml = [];
+
+    sheetSpecs.forEach((entry, idx) => {
+        const sheetNum = idx + 1;
+        const { layout, safeSheetName } = entry;
+        const colSpan = layout.colWidths.length;
+        const colsXml = layout.colWidths
+            .map((w, cIdx) => `<col min="${cIdx + 1}" max="${cIdx + 1}" width="${w}" customWidth="1"/>`)
+            .join('');
+        const rowsXml = layout.rows.map((row, rIdx) => {
+            const rowNum = rIdx + 1;
+            const spansAttr = row.cells.length > 0 ? ` spans="1:${colSpan}"` : '';
+            const cellsXml = row.cells.map((cell, cIdx) => serializeSheetCellXml(rowNum, cIdx, cell, styleMap, internString)).join('');
+            return `<row r="${rowNum}"${spansAttr} ht="${row.height}" customHeight="1">${cellsXml}</row>`;
+        }).join('');
+
+        const lastDataRowNum = layout.rows.length;
+        const dimensionXml = `<dimension ref="A1:${layout.lastColLetter}${lastDataRowNum}"/>`;
+        const autoFilterXml = layout.hasDataRows
+            ? `<autoFilter ref="A${layout.headerRowNum}:${layout.lastColLetter}${lastDataRowNum}"/>`
+            : '';
+        const mergesXml = layout.mergeRanges.length > 0
+            ? `<mergeCells count="${layout.mergeRanges.length}">${layout.mergeRanges.map(ref => `<mergeCell ref="${ref}"/>`).join('')}</mergeCells>`
+            : '';
+
+        // Strict OOXML CT_Worksheet sequence without frozen panes so both summary card and data table scroll freely together
+        const sheetXml =
+            `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+            `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
+            `<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>` +
+            dimensionXml +
+            `<sheetViews><sheetView${idx === 0 ? ' tabSelected="1"' : ''} workbookViewId="0"/></sheetViews>` +
+            `<sheetFormatPr defaultRowHeight="20"/>` +
+            `<cols>${colsXml}</cols>` +
+            `<sheetData>${rowsXml}</sheetData>` +
+            autoFilterXml +
+            mergesXml +
+            `<pageMargins left="0.5" right="0.5" top="0.6" bottom="0.6" header="0.3" footer="0.3"/>` +
+            `<pageSetup orientation="landscape" fitToWidth="1" fitToHeight="0"/>` +
+            `</worksheet>`;
+
+        zipEntries[`xl/worksheets/sheet${sheetNum}.xml`] = toUtf8(sheetXml);
+        contentTypeOverrides.push(
+            `<Override PartName="/xl/worksheets/sheet${sheetNum}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`
+        );
+        sheetTagsXml.push(`<sheet name="${escapeXmlText(safeSheetName)}" sheetId="${sheetNum}" r:id="rId${sheetNum}"/>`);
+        workbookRelTagsXml.push(
+            `<Relationship Id="rId${sheetNum}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${sheetNum}.xml"/>`
+        );
+    });
+
+    zipEntries['xl/sharedStrings.xml'] = toUtf8(buildSharedStringsXml(sharedStrings, sharedStringRefCount));
+
+    const stylesRelId = `rId${sheetSpecs.length + 1}`;
+    const sharedStringsRelId = `rId${sheetSpecs.length + 2}`;
+    workbookRelTagsXml.push(
+        `<Relationship Id="${stylesRelId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>`,
+        `<Relationship Id="${sharedStringsRelId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>`
+    );
+
+    const contentTypesXml =
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+        `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
+        `<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
+        `<Default Extension="xml" ContentType="application/xml"/>` +
+        contentTypeOverrides.join('') +
+        `</Types>`;
+
+    const relsXml =
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+        `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+        `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>` +
+        `</Relationships>`;
+
+    const workbookXml =
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+        `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
+        `<bookViews><workbookView xWindow="0" yWindow="0" windowWidth="24000" windowHeight="14000"/></bookViews>` +
+        `<sheets>${sheetTagsXml.join('')}</sheets>` +
+        `<calcPr calcId="191029" fullCalcOnLoad="1"/>` +
+        `</workbook>`;
+
+    const workbookRelsXml =
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+        `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+        workbookRelTagsXml.join('') +
+        `</Relationships>`;
+
+    zipEntries['[Content_Types].xml'] = toUtf8(contentTypesXml);
+    zipEntries['_rels/.rels'] = toUtf8(relsXml);
+    zipEntries['xl/workbook.xml'] = toUtf8(workbookXml);
+    zipEntries['xl/_rels/workbook.xml.rels'] = toUtf8(workbookRelsXml);
+
+    return fflateApi.zipSync(zipEntries);
+}
+
+function downloadWorkbookBytes(bytes, fileName) {
+    const blob = bytes instanceof Blob
+        ? bytes
+        : new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+function buildParticipantLeadingCells(item, rowIndex, rankFormula = null) {
+    const isAlt = rowIndex % 2 === 1;
+    const rankNum = item.rankNumber;
+    let rankStyle = isAlt ? 'rankRegularAlt' : 'rankRegular';
+    if (rankNum === null) {
+        rankStyle = isAlt ? 'dataMutedAlt' : 'dataMuted';
+    } else if (rankNum === 1) {
+        rankStyle = 'rankGold';
+    } else if (rankNum === 2) {
+        rankStyle = 'rankSilver';
+    } else if (rankNum === 3) {
+        rankStyle = 'rankBronze';
+    }
+
+    const milRank = item.rank || '-';
+    const unit = item.unit || '-';
+    return [
+        { value: rankNum !== null ? rankNum : '-', style: rankStyle, ...(rankFormula ? { formula: rankFormula } : {}) },
+        { value: String(item.nrp || '-'), style: isAlt ? 'dataIdAlt' : 'dataId', type: 'string' },
+        { value: milRank, style: milRank === '-' ? (isAlt ? 'dataMutedAlt' : 'dataMuted') : (isAlt ? 'dataCenterAlt' : 'dataCenter'), type: 'string' },
+        { value: item.name, style: isAlt ? 'dataNameAlt' : 'dataName', type: 'string' },
+        { value: unit, style: isAlt ? 'dataLeftAlt' : 'dataLeft', type: 'string' }
+    ];
+}
+
+function buildStatusCellSpec(status, formula = null) {
+    if (status === 'Passed') return { value: 'Passed', style: 'statusPassed', type: 'string', ...(formula ? { formula } : {}) };
+    if (status === 'Failed') return { value: 'Failed', style: 'statusFailed', type: 'string', ...(formula ? { formula } : {}) };
+    return { value: status || 'Pending', style: 'statusPending', type: 'string', ...(formula ? { formula } : {}) };
+}
+
+function buildScoreCellSpec(isGraded, value, isPassed, isAlt, useSubStyle = false, formula = null) {
+    if (!isGraded) {
+        return { value: '-', style: isAlt ? 'dataMutedAlt' : 'dataMuted', type: 'string', ...(formula ? { formula } : {}) };
+    }
+    const style = isPassed
+        ? (useSubStyle ? 'subScorePass' : 'scorePass')
+        : (useSubStyle ? 'subScoreFail' : 'scoreFail');
+    return { value, style, type: 'number', ...(formula ? { formula } : {}) };
+}
+
+function buildSingleExamSheetSpec(exam, filters, sheetNameOverride = 'Leaderboard Report') {
+    const rankedList = filterRankedListForExport(computeRankedList(exam), filters);
+    if (rankedList.length === 0) return null;
+
     const gradedList = rankedList.filter(r => r.isGraded);
-
-    if (rankedList.length === 0) {
-        if (!silent) showToast('No participant data available to export.', 'warning');
-        return;
-    }
-
     const scores = gradedList.map(r => r.finalScore);
     const passedCount = gradedList.filter(r => r.isPassed).length;
     const failedCount = gradedList.length - passedCount;
@@ -2633,151 +4447,355 @@ async function exportResultsToExcel(targetExamId, silent = false) {
 
     const mode = getExamScoringMode(exam);
     const isDirectMode = mode === 'direct';
-    const wb = XLSX.utils.book_new();
-    const wsData = [];
 
-    // Executive Header Block
-    wsData.push(['PRELIMINARY ASSESSMENT — OFFICIAL ASSESSMENT REPORT']);
-    wsData.push(['Exam Title', exam.title]);
-    wsData.push(['Scoring Mode', isDirectMode ? 'Direct Score (0-100)' : 'Questions (Correct / Wrong)']);
+    // Keep core fields (Exam Title, Scoring Mode, Total Questions, Passing Score) within rows 2-5 for disk parser compatibility
+    const summaryEntries = [
+        ['Exam Title', exam.title],
+        ['Scoring Mode', isDirectMode ? 'Direct Score (0-100)' : 'Questions (Correct / Wrong)']
+    ];
+    let totalQuestionsRowNum = null;
     if (!isDirectMode) {
-        wsData.push(['Total Questions', exam.questionCount]);
+        totalQuestionsRowNum = 2 + summaryEntries.length;
+        summaryEntries.push(['Total Questions', exam.questionCount]);
     }
-    wsData.push(['Passing Score', passingScore]);
-    wsData.push(['Total Participants', rankedList.length]);
-    wsData.push(['Evaluated Count', gradedList.length]);
-    wsData.push(['Passed Count', passedCount]);
-    wsData.push(['Failed Count', failedCount]);
-    wsData.push(['Class Average', Number(avgScore)]);
-    wsData.push(['Highest Score', Number(highestScore)]);
-    wsData.push(['Export Timestamp', new Date().toLocaleString('en-US')]);
-    wsData.push([]);
+    const passingRowNum = 2 + summaryEntries.length;
+    summaryEntries.push(
+        ['Passing Score', passingScore, 'summaryValueAccent'],
+        ['Unit Filter', filters.unitFilter === 'all' ? 'All Units' : filters.unitFilter]
+    );
+    if (filters.searchQuery) {
+        summaryEntries.push(['Search Filter', filters.searchQuery]);
+    }
 
-    // Ranked Table Header
-    const tableHeader = isDirectMode
-        ? [
-            'Rank #',
-            'Personnel ID',
-            'Military Rank',
-            'Full Name',
-            'Unit',
-            'Final Score (0-100)',
-            'Status'
-        ]
+    const totalParticipantsIdx = summaryEntries.length;
+    summaryEntries.push(['Total Participants', rankedList.length]);
+    summaryEntries.push(['Evaluated Count', gradedList.length]);
+    summaryEntries.push(['Passed Count', passedCount, 'summaryValuePass']);
+    summaryEntries.push(['Failed Count', failedCount, 'summaryValueFail']);
+    summaryEntries.push(['Class Average', Number(avgScore), 'summaryValueMetric']);
+    summaryEntries.push(['Highest Score', Number(highestScore), 'summaryValueMetric']);
+    summaryEntries.push(['Export Timestamp', new Date().toLocaleString('en-US')]);
+
+    const { firstDataRow, lastDataRow } = computeSheetCoordinates(summaryEntries.length, rankedList.length);
+    const scoreCol = isDirectMode ? 'F' : 'I';
+    const passingCol = isDirectMode ? 'G' : 'J';
+    const statusCol = isDirectMode ? 'H' : 'K';
+
+    summaryEntries[totalParticipantsIdx][4] = `COUNTA(D${firstDataRow}:D${lastDataRow})`;
+    summaryEntries[totalParticipantsIdx + 1][4] = `COUNT(${scoreCol}${firstDataRow}:${scoreCol}${lastDataRow})`;
+    summaryEntries[totalParticipantsIdx + 2][4] = `COUNTIF(${statusCol}${firstDataRow}:${statusCol}${lastDataRow},"Passed")`;
+    summaryEntries[totalParticipantsIdx + 3][4] = `COUNTIF(${statusCol}${firstDataRow}:${statusCol}${lastDataRow},"Failed")`;
+    summaryEntries[totalParticipantsIdx + 4][4] = `IF(COUNT(${scoreCol}${firstDataRow}:${scoreCol}${lastDataRow})>0,ROUND(AVERAGE(${scoreCol}${firstDataRow}:${scoreCol}${lastDataRow}),2),0)`;
+    summaryEntries[totalParticipantsIdx + 5][4] = `IF(COUNT(${scoreCol}${firstDataRow}:${scoreCol}${lastDataRow})>0,ROUND(MAX(${scoreCol}${firstDataRow}:${scoreCol}${lastDataRow}),2),0)`;
+
+    const modeColumns = isDirectMode
+        ? []
         : [
-            'Rank #',
-            'Personnel ID',
-            'Military Rank',
-            'Full Name',
-            'Unit',
-            'Correct Answers',
-            'Wrong Answers',
-            'Total Questions',
-            'Final Score (0-100)',
-            'Status'
+            { title: 'Correct Answers', headerStyle: 'tableHeaderCenter', minWch: 21, maxWch: 22 },
+            { title: 'Wrong Answers', headerStyle: 'tableHeaderCenter', minWch: 20, maxWch: 21 },
+            { title: 'Total Questions', headerStyle: 'tableHeaderCenter', minWch: 21, maxWch: 22 }
         ];
-    wsData.push(tableHeader);
+    const tailColumns = [
+        { title: 'Final Score (0-100)', headerStyle: 'tableHeaderCenter', minWch: 25, maxWch: 26 },
+        { title: 'Passing Score', headerStyle: 'tableHeaderCenter', minWch: 19, maxWch: 20 },
+        { title: 'Status', headerStyle: 'tableHeaderCenter', minWch: 15, maxWch: 16 }
+    ];
+    const tableColumns = [...makeReportLeadingColumns(), ...modeColumns, ...tailColumns];
 
-    const startDataRowIdx = wsData.length;
+    const dataRows = rankedList.map((item, rowIdx) => {
+        const r = firstDataRow + rowIdx;
+        const isAlt = rowIdx % 2 === 1;
+        const centerStyle = isAlt ? 'dataCenterAlt' : 'dataCenter';
+        const mutedStyle = isAlt ? 'dataMutedAlt' : 'dataMuted';
+        const rankFormula = `IF(ISNUMBER(${scoreCol}${r}),COUNTIF($${scoreCol}$${firstDataRow}:$${scoreCol}$${lastDataRow},">"&${scoreCol}${r})+1,"-")`;
+        const statusFormula = `IF(ISNUMBER(${scoreCol}${r}),IF(${scoreCol}${r}>=${passingCol}${r},"Passed","Failed"),"Pending")`;
+        const passingFormula = `$B$${passingRowNum}`;
 
-    // Ranked Table Rows
-    rankedList.forEach(item => {
-        if (isDirectMode) {
-            wsData.push([
-                item.rankNumber !== null ? item.rankNumber : '-',
-                String(item.nrp || '-'),
-                item.rank || '-',
-                item.name,
-                item.unit || '-',
-                item.isGraded ? item.finalScore : 0,
-                item.status
-            ]);
-        } else {
-            wsData.push([
-                item.rankNumber !== null ? item.rankNumber : '-',
-                String(item.nrp || '-'),
-                item.rank || '-',
-                item.name,
-                item.unit || '-',
-                item.isGraded ? item.correctCount : 0,
-                item.isGraded ? item.wrongCount : exam.questionCount,
-                exam.questionCount,
-                item.isGraded ? item.finalScore : 0,
-                item.status
-            ]);
-        }
+        const questionCells = isDirectMode
+            ? []
+            : [
+                item.isGraded ? { value: item.correctCount, style: centerStyle, type: 'number' } : { value: '-', style: mutedStyle, type: 'string' },
+                item.isGraded
+                    ? { value: item.wrongCount, style: centerStyle, type: 'number', formula: `IF(ISNUMBER(F${r}),H${r}-F${r},"-")` }
+                    : { value: '-', style: mutedStyle, type: 'string', formula: `IF(ISNUMBER(F${r}),H${r}-F${r},"-")` },
+                { value: exam.questionCount, style: centerStyle, type: 'number', formula: `$B$${totalQuestionsRowNum}` }
+            ];
+        const scoreFormula = isDirectMode
+            ? null
+            : `IF(ISNUMBER(F${r}),ROUND((F${r}/H${r})*100,2),"-")`;
+
+        return [
+            ...buildParticipantLeadingCells(item, rowIdx, rankFormula),
+            ...questionCells,
+            buildScoreCellSpec(item.isGraded, item.finalScore, item.isPassed, isAlt, false, scoreFormula),
+            { value: passingScore, style: 'passingRef', type: 'number', formula: passingFormula },
+            buildStatusCellSpec(item.status, statusFormula)
+        ];
     });
 
-    const ws = XLSX.utils.aoa_to_sheet(wsData);
-
-    // Explicitly enforce text type ('s') & '@' format on NRP column (Column B / index 1)
-    for (let i = 0; i < rankedList.length; i++) {
-        const nrpCellAddr = XLSX.utils.encode_cell({ r: startDataRowIdx + i, c: 1 });
-        if (ws[nrpCellAddr]) {
-            ws[nrpCellAddr].t = 's';
-            ws[nrpCellAddr].z = '@';
-            ws[nrpCellAddr].v = String(rankedList[i].nrp || '-');
+    return {
+        sheetName: sheetNameOverride,
+        bannerTitle: `${String(exam.title || 'Exam').toUpperCase()} — ASSESSMENT REPORT`,
+        summaryEntries,
+        tableColumns,
+        dataRows,
+        sheetRef: {
+            passingRowNum,
+            firstDataRow,
+            lastDataRow,
+            scoreCol,
+            statusCol
         }
+    };
+}
+
+async function exportLeaderboardToExcel() {
+    const selectedExamFilter = document.getElementById('rankingExamFilter')?.value || 'all';
+    if (selectedExamFilter === 'all') {
+        await exportOverallResultsToExcel();
+    } else {
+        await exportResultsToExcel(selectedExamFilter, false);
+    }
+}
+
+async function exportOverallResultsToExcel() {
+    if (appState.exams.length === 0) {
+        showToast('No exams available to export.', 'warning');
+        return;
+    }
+    const filters = getRankingExportFilters();
+    const rankedList = filterRankedListForExport(computeOverallRankedList(), filters);
+    const gradedList = rankedList.filter(r => r.isGraded);
+    if (rankedList.length === 0) {
+        showToast('No participant data matches the selected filter.', 'warning');
+        return;
     }
 
-    ws['!cols'] = isDirectMode
-        ? [
-            { wch: 10 }, // Rank #
-            { wch: 24 }, // NRP
-            { wch: 16 }, // Military Rank
-            { wch: 32 }, // Full Name
-            { wch: 24 }, // Satrad / Unit
-            { wch: 22 }, // Final Score (0-100)
-            { wch: 12 }  // Status
-        ]
-        : [
-            { wch: 10 }, // Rank #
-            { wch: 24 }, // NRP
-            { wch: 16 }, // Military Rank
-            { wch: 32 }, // Full Name
-            { wch: 24 }, // Satrad / Unit
-            { wch: 17 }, // Correct Answers
-            { wch: 17 }, // Wrong Answers
-            { wch: 17 }, // Total Questions
-            { wch: 22 }, // Final Score (0-100)
-            { wch: 12 }  // Status
-        ];
+    const usedSheetNames = new Set(['overall leaderboard']);
+    const perExamEntries = appState.exams
+        .map(exam => {
+            const tabName = allocateExcelSheetName(exam.title || 'Exam', usedSheetNames);
+            const spec = buildSingleExamSheetSpec(exam, filters, tabName);
+            return spec ? { exam, spec } : null;
+        })
+        .filter(Boolean);
+    const perExamSheetSpecs = perExamEntries.map(entry => entry.spec);
+    const examTabRefs = perExamEntries.map(({ exam, spec }) => ({
+        exam,
+        quoteName: `'${spec.sheetName.replace(/'/g, "''")}'`,
+        ...spec.sheetRef
+    }));
 
-    XLSX.utils.book_append_sheet(wb, ws, 'Leaderboard Report');
+    const seenIds = new Set();
+    const canLinkTabsById = examTabRefs.length === appState.exams.length && rankedList.every(p => {
+        const key = String(p.nrp || '').trim();
+        if (!key || key === '-' || seenIds.has(key)) return false;
+        seenIds.add(key);
+        return true;
+    });
+
+    const scores = gradedList.map(r => r.finalScore);
+    const passedCount = gradedList.filter(r => r.isPassed).length;
+    const failedCount = gradedList.length - passedCount;
+    const avgScore = gradedList.length > 0
+        ? (scores.reduce((acc, s) => acc + s, 0) / gradedList.length).toFixed(2)
+        : '0.00';
+    const highestScore = gradedList.length > 0 ? Math.max(...scores).toFixed(2) : '0.00';
+    const avgPassingScore = formatCleanNumber(
+        appState.exams.reduce((sum, ex) => sum + getExamPassingScore(ex), 0) / appState.exams.length
+    );
+    const examPassingSummary = appState.exams
+        .map(ex => `${ex.title}: ${getExamPassingScore(ex)}`)
+        .join(' | ');
+    const avgPassingFormula = examTabRefs.length > 0 && examTabRefs.length <= 255
+        ? `ROUND(AVERAGE(${examTabRefs.map(ref => `${ref.quoteName}!$B$${ref.passingRowNum}`).join(',')}),2)`
+        : null;
+
+    const summaryEntries = [
+        ['Scope', `All Exams (${appState.exams.length})`],
+        ['Unit Filter', filters.unitFilter === 'all' ? 'All Units' : filters.unitFilter]
+    ];
+    if (filters.searchQuery) {
+        summaryEntries.push(['Search Filter', filters.searchQuery]);
+    }
+    summaryEntries.push(
+        ['Average Passing Score', avgPassingScore, 'summaryValueAccent', 'number', avgPassingFormula],
+        ['Exam Passing Scores', examPassingSummary, 'summaryValueAccent', 'string']
+    );
+
+    const totalParticipantsIdx = summaryEntries.length;
+    summaryEntries.push(['Total Participants', rankedList.length]);
+    summaryEntries.push(['Evaluated Count', gradedList.length]);
+    summaryEntries.push(['Passed Count', passedCount, 'summaryValuePass']);
+    summaryEntries.push(['Failed Count', failedCount, 'summaryValueFail']);
+    summaryEntries.push(['Overall Average', Number(avgScore), 'summaryValueMetric']);
+    summaryEntries.push(['Highest Average', Number(highestScore), 'summaryValueMetric']);
+    summaryEntries.push(['Export Timestamp', new Date().toLocaleString('en-US')]);
+
+    const examsCount = appState.exams.length;
+    const firstExamCol = encodeExcelCol(5);
+    const lastExamCol = encodeExcelCol(4 + examsCount);
+    const avgScoreCol = encodeExcelCol(6 + examsCount);
+    const passingCol = encodeExcelCol(7 + examsCount);
+    const statusCol = encodeExcelCol(8 + examsCount);
+    const { firstDataRow, lastDataRow } = computeSheetCoordinates(summaryEntries.length, rankedList.length);
+
+    summaryEntries[totalParticipantsIdx][4] = `COUNTA(D${firstDataRow}:D${lastDataRow})`;
+    summaryEntries[totalParticipantsIdx + 1][4] = `COUNT(${avgScoreCol}${firstDataRow}:${avgScoreCol}${lastDataRow})`;
+    summaryEntries[totalParticipantsIdx + 2][4] = `COUNTIF(${statusCol}${firstDataRow}:${statusCol}${lastDataRow},"Passed")`;
+    summaryEntries[totalParticipantsIdx + 3][4] = `COUNTIF(${statusCol}${firstDataRow}:${statusCol}${lastDataRow},"Failed")`;
+    summaryEntries[totalParticipantsIdx + 4][4] = `IF(COUNT(${avgScoreCol}${firstDataRow}:${avgScoreCol}${lastDataRow})>0,ROUND(AVERAGE(${avgScoreCol}${firstDataRow}:${avgScoreCol}${lastDataRow}),2),0)`;
+    summaryEntries[totalParticipantsIdx + 5][4] = `IF(COUNT(${avgScoreCol}${firstDataRow}:${avgScoreCol}${lastDataRow})>0,ROUND(MAX(${avgScoreCol}${firstDataRow}:${avgScoreCol}${lastDataRow}),2),0)`;
+
+    const tableColumns = [
+        ...makeReportLeadingColumns(),
+        ...appState.exams.map(e => ({
+            title: `${e.title} (Passing: ${getExamPassingScore(e)})`,
+            headerStyle: 'tableHeaderCenter',
+            minWch: 22,
+            maxWch: 34
+        })),
+        { title: 'Exams Graded', headerStyle: 'tableHeaderCenter', minWch: 18, maxWch: 19 },
+        { title: 'Average Score (0-100)', headerStyle: 'tableHeaderCenter', minWch: 27, maxWch: 28 },
+        { title: 'Passing Score', headerStyle: 'tableHeaderCenter', minWch: 19, maxWch: 20 },
+        { title: 'Status', headerStyle: 'tableHeaderCenter', minWch: 15, maxWch: 16 }
+    ];
+
+    const dataRows = rankedList.map((item, rowIdx) => {
+        const r = firstDataRow + rowIdx;
+        const isAlt = rowIdx % 2 === 1;
+        const examRange = `${firstExamCol}${r}:${lastExamCol}${r}`;
+        const rankFormula = `IF(ISNUMBER(${avgScoreCol}${r}),COUNTIF($${avgScoreCol}$${firstDataRow}:$${avgScoreCol}$${lastDataRow},">"&${avgScoreCol}${r})+1,"-")`;
+        const examsGradedFormula = `COUNT(${examRange})&" / ${examsCount}"`;
+        const avgFormula = `IF(COUNT(${examRange})>0,ROUND(AVERAGE(${examRange}),2),"-")`;
+        const passingFormula = examTabRefs.length > 0
+            ? `IF(COUNT(${examRange})>0,ROUND((${examTabRefs.map((exRef, exIdx) => `IF(ISNUMBER(${encodeExcelCol(5 + exIdx)}${r}),${exRef.quoteName}!$B$${exRef.passingRowNum},0)`).join('+')})/COUNT(${examRange}),2),"-")`
+            : null;
+        const statusFormula = `IF(ISNUMBER(${avgScoreCol}${r}),IF(${avgScoreCol}${r}>=${passingCol}${r},"Passed","Failed"),"Pending")`;
+
+        const examScoreCells = appState.exams.map((e, exIdx) => {
+            const res = item.perExamScores[e.id];
+            const exRef = examTabRefs[exIdx];
+            const examScoreFormula = canLinkTabsById && exRef
+                ? `IFERROR(INDEX(${exRef.quoteName}!$${exRef.scoreCol}$${exRef.firstDataRow}:$${exRef.scoreCol}$${exRef.lastDataRow},MATCH(B${r},${exRef.quoteName}!$B$${exRef.firstDataRow}:$B$${exRef.lastDataRow},0)),"-")`
+                : null;
+            return buildScoreCellSpec(
+                Boolean(res && res.isGraded),
+                res ? res.finalScore : '-',
+                Boolean(res && res.isPassed),
+                isAlt,
+                true,
+                examScoreFormula
+            );
+        });
+        return [
+            ...buildParticipantLeadingCells(item, rowIdx, rankFormula),
+            ...examScoreCells,
+            { value: item.detailText, style: isAlt ? 'dataTextCenterAlt' : 'dataTextCenter', type: 'string', formula: examsGradedFormula },
+            buildScoreCellSpec(item.isGraded, item.finalScore, item.isPassed, isAlt, false, avgFormula),
+            item.isGraded
+                ? { value: item.passingScore, style: 'passingRef', type: 'number', ...(passingFormula ? { formula: passingFormula } : {}) }
+                : { value: '-', style: isAlt ? 'dataMutedAlt' : 'dataMuted', type: 'string', ...(passingFormula ? { formula: passingFormula } : {}) },
+            buildStatusCellSpec(item.status, statusFormula)
+        ];
+    });
+
+    const overallSheetSpec = {
+        sheetName: 'Overall Leaderboard',
+        bannerTitle: 'PRELIMINARY ASSESSMENT — OVERALL ASSESSMENT REPORT',
+        summaryEntries,
+        tableColumns,
+        dataRows
+    };
+
+    const fileName = filters.unitFilter === 'all'
+        ? 'Overall_Assessment_Report.xlsx'
+        : `Overall_Assessment_Report_${sanitizeExportSlug(filters.unitFilter, 'Unit')}.xlsx`;
+
+    const excelData = buildStyledReportWorkbookBytes([overallSheetSpec, ...perExamSheetSpecs]);
+    downloadWorkbookBytes(excelData, fileName);
+    showToast(`Excel report ${fileName} downloaded.`, 'success');
+}
+
+async function exportResultsToExcel(targetExamId, silent = false) {
+    const exam = targetExamId
+        ? (appState.exams.find(e => e.id === targetExamId) || getActiveExam())
+        : getActiveExam();
+    if (!exam) {
+        if (!silent) showToast('Create or select an exam before exporting results.', 'warning');
+        return;
+    }
+
+    const filters = silent ? { unitFilter: 'all', searchQuery: '' } : getRankingExportFilters();
+    const isUnfiltered = filters.unitFilter === 'all' && !filters.searchQuery;
+    const examSheetSpec = buildSingleExamSheetSpec(exam, filters, 'Leaderboard Report');
+
+    if (!examSheetSpec) {
+        if (!silent) showToast('No participant data matches the selected filter.', 'warning');
+        return;
+    }
 
     const examFolderName = exam.folderName || createExamFolderName(exam.title);
-    const reportFileName = `hasil_ujian_${examFolderName.replace(/\s+/g, '_')}.xlsx`;
-    const excelData = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
+    const serverReportFileName = `hasil_ujian_${examFolderName.replace(/\s+/g, '_')}.xlsx`;
+    const examSlug = sanitizeExportSlug(exam.title, 'Exam');
+    const downloadFileName = filters.unitFilter === 'all'
+        ? `${examSlug}_Assessment_Report.xlsx`
+        : `${examSlug}_${sanitizeExportSlug(filters.unitFilter, 'Unit')}_Assessment_Report.xlsx`;
+
+    const excelData = buildStyledReportWorkbookBytes(examSheetSpec);
     const excelBlob = new Blob([excelData], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
 
     if (usesLocalWorkbookServer()) {
-        const params = new URLSearchParams({ folderName: examFolderName, fileName: reportFileName });
-        try {
-            const response = await authFetch(`/api/exam-results?${params}`, {
+        if (isUnfiltered) {
+            const params = new URLSearchParams({ folderName: examFolderName, fileName: serverReportFileName });
+            try {
+                const response = await authFetch(`/api/exam-results?${params}`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' },
+                    body: excelBlob
+                });
+                const result = await response.json();
+                if (!response.ok) throw new Error(result.error || 'Failed to save Excel report.');
+            } catch (error) {
+                console.error('Unable to save the exam report using the local server:', error);
+                if (!silent) showToast(`Failed to save Excel backup: ${error.message}`, 'error');
+            }
+        }
+        if (!silent) {
+            downloadWorkbookBytes(excelBlob, downloadFileName);
+            showToast(`Excel report ${downloadFileName} downloaded.`, 'success');
+        }
+        return;
+    }
+
+    if (usesCloudBlobServer() && !silent) {
+        downloadWorkbookBytes(excelBlob, downloadFileName);
+        if (isUnfiltered) {
+            const params = new URLSearchParams({ folderName: examFolderName, fileName: serverReportFileName });
+            authFetch(`/api/exam-results?${params}`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' },
                 body: excelBlob
+            }).catch(err => {
+                console.warn('Background cloud report upload failed:', err);
             });
-            const result = await response.json();
-            if (!response.ok) throw new Error(result.error || 'Failed to save Excel report.');
-            if (!silent) showToast(`Excel report saved to ${examFolderName}/${reportFileName}.`, 'success');
-            return;
-        } catch (error) {
-            console.error('Unable to save the exam report using the local server:', error);
-            showToast(`Failed to save Excel report: ${error.message}`, 'error');
-            return;
         }
+        showToast(`Excel report ${downloadFileName} downloaded.`, 'success');
+        return;
     }
 
     const rootDir = await ensureExamRootDirectoryHandle();
-    if (rootDir) {
+    if (rootDir && isUnfiltered) {
         try {
             const examDirectory = await rootDir.getDirectoryHandle(examFolderName, { create: true });
-            const fileHandle = await examDirectory.getFileHandle(reportFileName, { create: true });
+            const fileHandle = await examDirectory.getFileHandle(serverReportFileName, { create: true });
             const writable = await fileHandle.createWritable();
             await writable.write(excelBlob);
             await writable.close();
-            if (!silent) showToast(`Excel report saved to ${examFolderName}/${reportFileName}.`, 'success');
+            if (!silent) {
+                downloadWorkbookBytes(excelBlob, downloadFileName);
+                showToast(`Excel report ${downloadFileName} downloaded & saved to folder.`, 'success');
+            }
             return;
         } catch (error) {
             console.warn('Direct folder export unavailable, falling back to browser download:', error);
@@ -2785,8 +4803,8 @@ async function exportResultsToExcel(targetExamId, silent = false) {
     }
 
     if (!silent) {
-        XLSX.writeFile(wb, reportFileName);
-        showToast(`Excel report ${reportFileName} downloaded.`, 'success');
+        downloadWorkbookBytes(excelBlob, downloadFileName);
+        showToast(`Excel report ${downloadFileName} downloaded.`, 'success');
     }
 }
 
@@ -2794,190 +4812,243 @@ async function exportResultsToExcel(targetExamId, silent = false) {
 // 9. MODAL CONTROLLERS
 // =========================================================================
 function setupModalListeners() {
-    document.getElementById('examForm').addEventListener('submit', async (e) => {
-        e.preventDefault();
-        const editId = document.getElementById('editExamId').value;
-        const title = document.getElementById('examTitleInput').value.trim();
-        const scoringMode = document.querySelector('input[name="examScoringMode"]:checked')?.value === 'direct' ? 'direct' : 'questions';
-        const questionCount = scoringMode === 'questions'
-            ? Math.min(500, Math.max(1, parseInt(document.getElementById('examQuestionCountInput').value, 10) || 44))
-            : null;
-        const rawPassing = parseFloat(document.getElementById('examPassingScoreInput').value);
-        const passingScore = !isNaN(rawPassing) ? Math.min(100, Math.max(0, formatCleanNumber(rawPassing))) : 75;
+    const examForm = document.getElementById('examForm');
+    if (examForm && examForm.dataset.bound !== '1') {
+        examForm.dataset.bound = '1';
+        examForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const editId = document.getElementById('editExamId').value;
+            const title = document.getElementById('examTitleInput').value.trim();
+            const scoringMode = document.querySelector('input[name="examScoringMode"]:checked')?.value === 'direct' ? 'direct' : 'questions';
+            const questionCount = scoringMode === 'questions'
+                ? Math.min(500, Math.max(1, parseInt(document.getElementById('examQuestionCountInput').value, 10) || 44))
+                : null;
+            const rawPassing = parseFloat(document.getElementById('examPassingScoreInput').value);
+            const passingScore = !isNaN(rawPassing) ? Math.min(100, Math.max(0, formatCleanNumber(rawPassing))) : 75;
 
-        if (!title) return;
+            if (!title) return;
 
-        if (editId) {
-            const idx = appState.exams.findIndex(ex => ex.id === editId);
-            if (idx > -1) {
-                const prevExam = appState.exams[idx];
-                const prevMode = getExamScoringMode(prevExam);
-                const prevQuestionCount = Math.max(1, parseInt(prevExam.questionCount, 10) || 44);
-                const oldFolderName = prevExam.folderName || createExamFolderName(prevExam.title);
+            if (editId) {
+                const idx = appState.exams.findIndex(ex => ex.id === editId);
+                if (idx > -1) {
+                    const prevExam = appState.exams[idx];
+                    const prevMode = getExamScoringMode(prevExam);
+                    const prevQuestionCount = Math.max(1, parseInt(prevExam.questionCount, 10) || 44);
+                    const oldFolderName = prevExam.folderName || createExamFolderName(prevExam.title);
 
-                const updatedGrades = JSON.parse(JSON.stringify(appState.grades[editId] || {}));
-                let adjustedCount = 0;
-                let convertedToDirectCount = 0;
-                let convertedToQuestionsCount = 0;
+                    const updatedGrades = JSON.parse(JSON.stringify(appState.grades[editId] || {}));
+                    let adjustedCount = 0;
+                    let convertedToDirectCount = 0;
+                    let convertedToQuestionsCount = 0;
 
-                Object.keys(updatedGrades).forEach(pid => {
-                    const rec = updatedGrades[pid];
-                    if (!rec) return;
-                    if (scoringMode === 'direct') {
-                        if (prevMode === 'questions') {
-                            if (rec.correctCount !== null && rec.correctCount !== undefined && rec.correctCount !== '') {
-                                const correct = Math.min(prevQuestionCount, Math.max(0, parseFloat(rec.correctCount) || 0));
-                                rec.directScore = formatCleanNumber((correct / prevQuestionCount) * 100);
-                                delete rec.correctCount;
-                                convertedToDirectCount++;
-                            } else {
-                                delete rec.correctCount;
-                                rec.directScore = null;
+                    Object.keys(updatedGrades).forEach(pid => {
+                        const rec = updatedGrades[pid];
+                        if (!rec) return;
+                        if (scoringMode === 'direct') {
+                            if (prevMode === 'questions') {
+                                if (rec.correctCount !== null && rec.correctCount !== undefined && rec.correctCount !== '') {
+                                    const correct = Math.min(prevQuestionCount, Math.max(0, parseFloat(rec.correctCount) || 0));
+                                    rec.directScore = formatCleanNumber((correct / prevQuestionCount) * 100);
+                                    delete rec.correctCount;
+                                    convertedToDirectCount++;
+                                } else {
+                                    delete rec.correctCount;
+                                    rec.directScore = null;
+                                }
+                            }
+                        } else {
+                            if (prevMode === 'direct') {
+                                if (rec.directScore !== null && rec.directScore !== undefined && rec.directScore !== '') {
+                                    const score = Math.min(100, Math.max(0, parseFloat(rec.directScore) || 0));
+                                    rec.correctCount = Math.min(questionCount, Math.max(0, Math.round((score / 100) * questionCount)));
+                                    delete rec.directScore;
+                                    convertedToQuestionsCount++;
+                                } else {
+                                    delete rec.directScore;
+                                    rec.correctCount = null;
+                                }
+                            } else if (rec.correctCount !== null && rec.correctCount !== undefined && rec.correctCount > questionCount) {
+                                rec.correctCount = questionCount;
+                                adjustedCount++;
                             }
                         }
-                    } else {
-                        if (prevMode === 'direct') {
-                            if (rec.directScore !== null && rec.directScore !== undefined && rec.directScore !== '') {
-                                const score = Math.min(100, Math.max(0, parseFloat(rec.directScore) || 0));
-                                rec.correctCount = Math.min(questionCount, Math.max(0, Math.round((score / 100) * questionCount)));
-                                delete rec.directScore;
-                                convertedToQuestionsCount++;
-                            } else {
-                                delete rec.directScore;
-                                rec.correctCount = null;
-                            }
-                        } else if (rec.correctCount !== null && rec.correctCount !== undefined && rec.correctCount > questionCount) {
-                            rec.correctCount = questionCount;
-                            adjustedCount++;
-                        }
+                    });
+
+                    const updatedExamDraft = {
+                        ...prevExam,
+                        title,
+                        scoringMode,
+                        questionCount,
+                        passingScore
+                    };
+
+                    let renameResult;
+                    try {
+                        renameResult = await renameExamFolder(oldFolderName, updatedExamDraft, updatedGrades);
+                    } catch (error) {
+                        console.error('Unable to update exam folder:', error);
+                        showToast(`Failed to update exam: ${error.message}`, 'error');
+                        return;
                     }
-                });
 
-                const updatedExamDraft = {
-                    ...prevExam,
+                    appState.exams[idx] = renameResult.exam
+                        ? { ...updatedExamDraft, ...renameResult.exam, folderName: renameResult.folderName }
+                        : { ...updatedExamDraft, folderName: renameResult.folderName };
+                    appState.grades[editId] = renameResult.grades || updatedGrades;
+                    dirtyGradeEntries.delete(editId);
+
+                    if (renameResult.hasReport && usesLocalWorkbookServer()) {
+                        await exportResultsToExcel(editId, true);
+                    }
+
+                    if (adjustedCount > 0) {
+                        showToast(`Exam updated & ${adjustedCount} scores capped at ${questionCount} questions.`, 'warning');
+                    } else if (convertedToDirectCount > 0) {
+                        showToast(`Converted ${convertedToDirectCount} scores to 0–100 scale.`, 'success');
+                    } else if (convertedToQuestionsCount > 0) {
+                        showToast(`Converted ${convertedToQuestionsCount} scores to correct answers (out of ${questionCount} questions).`, 'success');
+                    } else {
+                        showToast('Exam configuration updated.', 'success');
+                    }
+                }
+            } else {
+                const createdAt = new Date().toISOString();
+                const newId = 'exam_' + Date.now();
+                const newExam = {
+                    id: newId,
                     title,
                     scoringMode,
                     questionCount,
-                    passingScore
+                    passingScore,
+                    createdAt
                 };
-
-                let renameResult;
+                let folderName;
                 try {
-                    renameResult = await renameExamFolder(oldFolderName, updatedExamDraft, updatedGrades);
+                    folderName = await createExamFolder(newExam);
+                    if (!folderName) return;
                 } catch (error) {
-                    console.error('Unable to update exam folder:', error);
-                    showToast(`Failed to update exam folder: ${error.message}`, 'error');
+                    if (error.name === 'AbortError') return;
+                    console.error('Unable to create the exam folder:', error);
+                    showToast(`Exam was not created: ${error.message}`, 'error');
                     return;
                 }
+                appState.exams.push({
+                    ...newExam,
+                    folderName
+                });
+                appState.activeExamId = newId;
+                appState.grades[newId] = {};
+                showToast(`Exam "${title}" created (${scoringMode === 'direct' ? 'Direct Score' : `${questionCount} questions`}).`, 'success');
+            }
 
-                appState.exams[idx] = {
-                    ...updatedExamDraft,
-                    folderName: renameResult.folderName
-                };
-                appState.grades[editId] = updatedGrades;
+            saveState();
+            closeExamModal();
 
-                if (renameResult.hasReport) {
-                    await exportResultsToExcel(editId, true);
-                }
-
-                if (adjustedCount > 0) {
-                    showToast(`Exam updated & ${adjustedCount} scores capped at ${questionCount} questions.`, 'warning');
-                } else if (convertedToDirectCount > 0) {
-                    showToast(`Converted ${convertedToDirectCount} scores to 0–100 scale.`, 'success');
-                } else if (convertedToQuestionsCount > 0) {
-                    showToast(`Converted ${convertedToQuestionsCount} scores to correct answers (out of ${questionCount} questions).`, 'success');
-                } else {
-                    showToast('Exam configuration & folder updated.', 'success');
+            if (!editId && currentActiveTab !== 'grading') {
+                await switchTab('grading');
+            } else {
+                renderAll();
+                if (!editId) {
+                    updateBrowserRoute('grading', true);
                 }
             }
-        } else {
-            const createdAt = new Date().toISOString();
-            const newId = 'exam_' + Date.now();
-            const newExam = {
-                id: newId,
-                title,
-                scoringMode,
-                questionCount,
-                passingScore,
-                createdAt
-            };
-            let folderName;
-            try {
-                folderName = await createExamFolder(newExam);
-                if (!folderName) return;
-            } catch (error) {
-                if (error.name === 'AbortError') return;
-                console.error('Unable to create the exam folder:', error);
-                showToast(`Exam was not created because folder creation failed: ${error.message}`, 'error');
+            if (!editId && typeof window.scrollTo === 'function') {
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+            }
+        });
+    }
+
+    const participantForm = document.getElementById('participantForm');
+    if (participantForm && participantForm.dataset.bound !== '1') {
+        participantForm.dataset.bound = '1';
+        participantForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            if (!requireParticipantWorkbook()) return;
+            const editId = document.getElementById('editParticipantId').value;
+            const rank = document.getElementById('pRankInput').value.trim();
+            const nrp = document.getElementById('pNrpInput').value.trim();
+            const name = document.getElementById('pNameInput').value.trim();
+            const position = document.getElementById('pPositionInput').value.trim();
+            const unit = document.getElementById('pUnitInput').value.trim();
+
+            if (!name || !nrp || !rank) return;
+            const duplicate = appState.participants.find(p => p.nrp === nrp && p.id !== editId);
+            if (duplicate) {
+                showToast(`Personnel ID ${nrp} is already registered.`, 'warning');
                 return;
             }
-            appState.exams.push({
-                ...newExam,
-                folderName
-            });
-            appState.activeExamId = newId;
-            appState.grades[newId] = {};
-            showToast(`Exam "${title}" created (${scoringMode === 'direct' ? 'Direct Score' : `${questionCount} questions`}).`, 'success');
-        }
 
-        saveState();
-        closeExamModal();
-        renderAll();
-    });
+            if (usesRealtimeSyncServer()) {
+                const submitBtn = document.getElementById('participantSubmitBtn');
+                if (submitBtn) submitBtn.disabled = true;
+                setSyncUiStatus('saving', 'Saving...');
+                markSyncActivity();
+                try {
+                    const response = await authFetch('/api/participants', {
+                        method: 'PATCH',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            action: 'upsert',
+                            previousId: editId || undefined,
+                            participant: { rank, nrp, name, position, unit }
+                        })
+                    });
+                    const result = await response.json().catch(() => ({}));
+                    if (!response.ok) throw new Error(result.error || 'Failed to save participant.');
+                    applyServerParticipantsPayload(result, false);
+                    lastSuccessfulSyncAt = Date.now();
+                    setSyncUiStatus('synced');
+                    broadcastSyncHint({ type: 'participant-upserted' });
+                    closeParticipantModal();
+                    showToast(editId ? `Updated participant "${name}".` : `Participant "${name}" added.`, 'success');
+                } catch (error) {
+                    if (error.message !== 'Authentication required.') {
+                        setSyncUiStatus('error', error.message);
+                        showToast(error.message || 'Failed to save participant.', 'error');
+                    }
+                } finally {
+                    if (submitBtn) submitBtn.disabled = false;
+                }
+                return;
+            }
 
-    document.getElementById('participantForm').addEventListener('submit', (e) => {
-        e.preventDefault();
-        if (!requireParticipantWorkbook()) return;
-        const editId = document.getElementById('editParticipantId').value;
-        const rank = document.getElementById('pRankInput').value.trim();
-        const nrp = document.getElementById('pNrpInput').value.trim();
-        const name = document.getElementById('pNameInput').value.trim();
-        const position = document.getElementById('pPositionInput').value.trim();
-        const unit = document.getElementById('pUnitInput').value.trim();
-
-        if (!name || !nrp || !rank) return;
-        const duplicate = appState.participants.find(p => p.nrp === nrp && p.id !== editId);
-        if (duplicate) {
-            showToast(`Personnel ID ${nrp} is already registered.`, 'warning');
-            return;
-        }
-
-        if (editId) {
-            const idx = appState.participants.findIndex(p => p.id === editId);
-            if (idx > -1) {
-                const oldId = appState.participants[idx].id;
-                const newId = createParticipantId(nrp, appState.participants[idx].originalOrder);
-                migrateParticipantGrades(oldId, newId);
-                appState.participants[idx] = {
-                    ...appState.participants[idx],
-                    id: newId,
+            if (editId) {
+                const idx = appState.participants.findIndex(p => p.id === editId);
+                if (idx > -1) {
+                    const oldId = appState.participants[idx].id;
+                    const newId = createParticipantId(nrp, appState.participants[idx].originalOrder);
+                    migrateParticipantGrades(oldId, newId);
+                    appState.participants[idx] = {
+                        ...appState.participants[idx],
+                        id: newId,
+                        rank,
+                        nrp,
+                        name,
+                        position,
+                        unit
+                    };
+                }
+                appState.participants = sortByRank(appState.participants);
+                showToast(`Updated participant "${name}".`, 'success');
+            } else {
+                appState.participants.push({
+                    id: createParticipantId(nrp, appState.participants.length + 1),
                     rank,
                     nrp,
                     name,
                     position,
-                    unit
-                };
+                    unit,
+                    originalOrder: appState.participants.length
+                });
+                appState.participants = sortByRank(appState.participants);
+                showToast(`Participant "${name}" added.`, 'success');
             }
-            appState.participants = sortByRank(appState.participants);
-            showToast(`Updated participant "${name}".`, 'success');
-        } else {
-            appState.participants.push({
-                id: createParticipantId(nrp, appState.participants.length + 1),
-                rank,
-                nrp,
-                name,
-                position,
-                unit,
-                originalOrder: appState.participants.length
-            });
-            appState.participants = sortByRank(appState.participants);
-            showToast(`Participant "${name}" added.`, 'success');
-        }
 
-        saveState();
-        closeParticipantModal();
-        renderAll();
-    });
+            saveState();
+            closeParticipantModal();
+            renderAll();
+        });
+    }
 }
 
 function updateExamModalModeUI(mode) {
@@ -3052,12 +5123,13 @@ function confirmDeleteExam() {
                 clearTimeout(examGradesSaveTimers.get(exam.id));
                 examGradesSaveTimers.delete(exam.id);
             }
+            dirtyGradeEntries.delete(exam.id);
             const folderName = exam.folderName || createExamFolderName(exam.title);
             try {
-                await deleteExamFolder(folderName);
+                await deleteExamFolder(folderName, exam.id);
             } catch (error) {
                 console.error('Unable to delete exam folder:', error);
-                showToast(`Failed to delete exam folder: ${error.message}`, 'error');
+                showToast(`Failed to delete exam: ${error.message}`, 'error');
                 return;
             }
             appState.exams = appState.exams.filter(e => e.id !== exam.id);
@@ -3119,11 +5191,12 @@ function confirmResetAllData() {
         'This clears exams and scores saved in the browser. The linked Excel roster will stay unchanged and reload afterward. Continue?',
         () => {
             localStorage.removeItem(STORAGE_KEY);
+            dirtyGradeEntries.clear();
             participantWorkbookGeneration++;
             pendingParticipantSnapshot = null;
             participantWorkbookHandle = null;
             appState = { participants: [], exams: [], activeExamId: null, grades: {} };
-            initApp();
+            initApp(serverSessionInfo);
             showToast('Workspace reset to defaults.', 'success');
         }
     );

@@ -3,6 +3,7 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const blobStore = require('../lib/blob-store');
 
 const SESSION_COOKIE_NAME = 'evalrank_session';
 const RATE_COOKIE_NAME = 'evalrank_rl';
@@ -10,8 +11,11 @@ const SESSION_TTL_SEC = 8 * 60 * 60; // 8 hours
 const MAX_FAILED_ATTEMPTS = 5;
 const LOCK_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 const MAX_LOGIN_BODY_BYTES = 8192;
+const MAX_DATA_BODY_BYTES = 4 * 1024 * 1024; // 4 MB
+const MAX_BINARY_BODY_BYTES = 10 * 1024 * 1024; // 10 MB
 
 const PRIVATE_DIR = path.resolve(__dirname, '..', 'private');
+const PARTICIPANTS_SEED_PATH = path.resolve(PRIVATE_DIR, 'data_peserta.xlsx');
 const ALLOWED_RESOURCES = Object.freeze({
     'shell': { file: 'workspace.html', type: 'text/html; charset=utf-8' },
     'score.html': { file: 'score.html', type: 'text/html; charset=utf-8' },
@@ -200,32 +204,52 @@ function sendJson(res, statusCode, payload, cookies = []) {
     res.end(JSON.stringify(payload));
 }
 
-function readJsonBody(req) {
-    if (req.body && typeof req.body === 'object') {
+function readRawBody(req, maxBytes) {
+    if (Buffer.isBuffer(req.body)) {
+        if (req.body.length > maxBytes) {
+            return Promise.reject(Object.assign(new Error('Request payload too large.'), { statusCode: 413 }));
+        }
         return Promise.resolve(req.body);
+    }
+    if (typeof req.body === 'string') {
+        const buf = Buffer.from(req.body, 'utf8');
+        if (buf.length > maxBytes) {
+            return Promise.reject(Object.assign(new Error('Request payload too large.'), { statusCode: 413 }));
+        }
+        return Promise.resolve(buf);
     }
     return new Promise((resolve, reject) => {
         let size = 0;
         const chunks = [];
         req.on('data', chunk => {
             size += chunk.length;
-            if (size > MAX_LOGIN_BODY_BYTES) {
+            if (size > maxBytes) {
                 reject(Object.assign(new Error('Request payload too large.'), { statusCode: 413 }));
                 req.destroy();
                 return;
             }
             chunks.push(chunk);
         });
-        req.on('end', () => {
-            try {
-                const raw = Buffer.concat(chunks).toString('utf8');
-                resolve(raw ? JSON.parse(raw) : {});
-            } catch {
-                reject(Object.assign(new Error('Invalid JSON payload.'), { statusCode: 400 }));
-            }
-        });
+        req.on('end', () => resolve(Buffer.concat(chunks)));
         req.on('error', err => reject(err));
     });
+}
+
+async function readJsonBody(req, maxBytes = MAX_LOGIN_BODY_BYTES) {
+    if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
+        const serializedBytes = Buffer.byteLength(JSON.stringify(req.body), 'utf8');
+        if (serializedBytes > maxBytes) {
+            throw Object.assign(new Error('Request payload too large.'), { statusCode: 413 });
+        }
+        return req.body;
+    }
+    const rawBuf = await readRawBody(req, maxBytes);
+    try {
+        const raw = rawBuf.toString('utf8');
+        return raw ? JSON.parse(raw) : {};
+    } catch {
+        throw Object.assign(new Error('Invalid JSON payload.'), { statusCode: 400 });
+    }
 }
 
 function getRateLimitState(req, cookies, secret) {
@@ -259,134 +283,327 @@ function authenticateSession(req, config) {
     return { username: config.username, role: 'admin' };
 }
 
-module.exports = async function handler(req, res) {
-    const urlObj = new URL(req.url, 'http://localhost');
-    const routeParam = urlObj.searchParams.get('route');
-    const pathname = routeParam
-        ? `/api/${String(routeParam).replace(/^\/+/, '')}`
-        : urlObj.pathname;
-    const method = String(req.method || 'GET').toUpperCase();
-    const config = getAuthConfig();
-    const secure = isSecureRequest(req);
+function createHandler(store = blobStore, routerOptions = {}) {
+    return async function handler(req, res) {
+        const urlObj = new URL(req.url, 'http://localhost');
+        const routeParam = urlObj.searchParams.get('route');
+        const rawPathname = routeParam
+            ? `/api/${String(routeParam).replace(/^\/+/, '')}`
+            : urlObj.pathname;
+        const pathname = rawPathname.length > 1 ? rawPathname.replace(/\/+$/, '') : rawPathname;
+        const method = String(req.method || 'GET').toUpperCase();
+        const config = getAuthConfig();
+        const secure = isSecureRequest(req);
+        const storeConfigured = typeof store.isConfigured === 'function' ? store.isConfigured() : true;
+        const storageMode = storeConfigured ? (store.storageMode || 'blob') : 'none';
+        const realtimeSync = storeConfigured ? Boolean(store.realtimeSync) : false;
+        const getLanUrls = () => (typeof routerOptions.getLanUrls === 'function' ? routerOptions.getLanUrls() : []);
 
-    if (pathname === '/api/session' && method === 'GET') {
-        const user = authenticateSession(req, config);
-        return sendJson(res, 200, {
-            authenticated: Boolean(user),
-            configured: config.configured,
-            user
-        });
-    }
-
-    if (pathname === '/api/login' && method === 'POST') {
-        if (!config.configured) {
-            return sendJson(res, 503, {
-                error: 'Server authentication is not configured. Set ADMIN_USERNAME, ADMIN_PASSWORD_HASH (or ADMIN_PASSWORD), and SESSION_SECRET.'
-            });
-        }
-        if (!checkOriginMatchesHost(req)) {
-            return sendJson(res, 403, { error: 'Forbidden cross-origin request.' });
-        }
-
-        const cookies = parseCookies(req);
-        const rate = getRateLimitState(req, cookies, config.sessionSecret);
-        const now = Date.now();
-        if (rate.lockUntil > now) {
-            const retrySec = Math.max(1, Math.ceil((rate.lockUntil - now) / 1000));
-            res.setHeader('Retry-After', String(retrySec));
-            return sendJson(res, 429, {
-                error: `Too many failed login attempts. Try again in ${Math.ceil(retrySec / 60)} minute(s).`
+        if (pathname === '/api/session' && method === 'GET') {
+            const user = authenticateSession(req, config);
+            return sendJson(res, 200, {
+                authenticated: Boolean(user),
+                configured: config.configured,
+                storageMode,
+                storageConfigured: storeConfigured,
+                realtimeSync,
+                ...(user && storageMode === 'local' ? { lanUrls: getLanUrls() } : {}),
+                user
             });
         }
 
-        let body;
-        try {
-            body = await readJsonBody(req);
-        } catch (err) {
-            return sendJson(res, err.statusCode || 400, { error: err.message });
-        }
+        if (pathname === '/api/login' && method === 'POST') {
+            if (!config.configured) {
+                return sendJson(res, 503, {
+                    error: 'Server authentication is not configured. Set ADMIN_USERNAME, ADMIN_PASSWORD_HASH (or ADMIN_PASSWORD), and SESSION_SECRET.'
+                });
+            }
+            if (!checkOriginMatchesHost(req)) {
+                return sendJson(res, 403, { error: 'Forbidden cross-origin request.' });
+            }
 
-        const inputUser = String(body.username || '').trim();
-        const inputPass = typeof body.password === 'string' ? body.password : '';
-        const validUser = constantTimeStringEqual(inputUser, config.username);
-        const validPass = verifyPassword(inputPass, config);
+            const cookies = parseCookies(req);
+            const rate = getRateLimitState(req, cookies, config.sessionSecret);
+            const now = Date.now();
+            if (rate.lockUntil > now) {
+                const retrySec = Math.max(1, Math.ceil((rate.lockUntil - now) / 1000));
+                res.setHeader('Retry-After', String(retrySec));
+                return sendJson(res, 429, {
+                    error: `Too many failed login attempts. Try again in ${Math.ceil(retrySec / 60)} minute(s).`
+                });
+            }
 
-        if (!validUser || !validPass) {
-            const nextFails = rate.fails + 1;
-            const nextLockUntil = nextFails >= MAX_FAILED_ATTEMPTS ? now + LOCK_WINDOW_MS : 0;
-            failedLoginStore.set(rate.ip, {
-                fails: nextFails,
-                firstFailAt: rate.firstFailAt,
-                lockUntil: nextLockUntil
-            });
-            const rlToken = signToken({
-                ip: rate.ip,
-                fails: nextFails,
-                lockUntil: nextLockUntil,
-                exp: Math.floor((now + LOCK_WINDOW_MS) / 1000)
+            let body;
+            try {
+                body = await readJsonBody(req, MAX_LOGIN_BODY_BYTES);
+            } catch (err) {
+                return sendJson(res, err.statusCode || 400, { error: err.message });
+            }
+
+            const inputUser = String(body.username || '').trim();
+            const inputPass = typeof body.password === 'string' ? body.password : '';
+            const validUser = constantTimeStringEqual(inputUser, config.username);
+            const validPass = verifyPassword(inputPass, config);
+
+            if (!validUser || !validPass) {
+                const nextFails = rate.fails + 1;
+                const nextLockUntil = nextFails >= MAX_FAILED_ATTEMPTS ? now + LOCK_WINDOW_MS : 0;
+                failedLoginStore.set(rate.ip, {
+                    fails: nextFails,
+                    firstFailAt: rate.firstFailAt,
+                    lockUntil: nextLockUntil
+                });
+                const rlToken = signToken({
+                    ip: rate.ip,
+                    fails: nextFails,
+                    lockUntil: nextLockUntil,
+                    exp: Math.floor((now + LOCK_WINDOW_MS) / 1000)
+                }, config.sessionSecret);
+                const rlCookie = formatCookie(RATE_COOKIE_NAME, rlToken, LOCK_WINDOW_MS / 1000, secure);
+
+                await new Promise(resolve => setTimeout(resolve, 300));
+                const remaining = Math.max(0, MAX_FAILED_ATTEMPTS - nextFails);
+                const message = nextLockUntil
+                    ? 'Too many failed attempts. Login temporarily locked for 15 minutes.'
+                    : `Invalid username or password.${remaining > 0 ? ` (${remaining} attempt(s) left)` : ''}`;
+                return sendJson(res, nextLockUntil ? 429 : 401, { error: message }, [rlCookie]);
+            }
+
+            failedLoginStore.delete(rate.ip);
+            const nowSec = Math.floor(now / 1000);
+            const sessionToken = signToken({
+                u: config.username,
+                r: 'admin',
+                iat: nowSec,
+                exp: nowSec + SESSION_TTL_SEC,
+                jti: crypto.randomBytes(16).toString('hex')
             }, config.sessionSecret);
-            const rlCookie = formatCookie(RATE_COOKIE_NAME, rlToken, LOCK_WINDOW_MS / 1000, secure);
 
-            await new Promise(resolve => setTimeout(resolve, 300));
-            const remaining = Math.max(0, MAX_FAILED_ATTEMPTS - nextFails);
-            const message = nextLockUntil
-                ? 'Too many failed attempts. Login temporarily locked for 15 minutes.'
-                : `Invalid username or password.${remaining > 0 ? ` (${remaining} attempt(s) left)` : ''}`;
-            return sendJson(res, nextLockUntil ? 429 : 401, { error: message }, [rlCookie]);
+            return sendJson(res, 200, {
+                authenticated: true,
+                storageMode,
+                storageConfigured: storeConfigured,
+                realtimeSync,
+                ...(storageMode === 'local' ? { lanUrls: getLanUrls() } : {}),
+                user: { username: config.username, role: 'admin' }
+            }, [
+                formatCookie(SESSION_COOKIE_NAME, sessionToken, SESSION_TTL_SEC, secure),
+                formatCookie(RATE_COOKIE_NAME, '', 0, secure)
+            ]);
         }
 
-        failedLoginStore.delete(rate.ip);
-        const nowSec = Math.floor(now / 1000);
-        const sessionToken = signToken({
-            u: config.username,
-            r: 'admin',
-            iat: nowSec,
-            exp: nowSec + SESSION_TTL_SEC,
-            jti: crypto.randomBytes(16).toString('hex')
-        }, config.sessionSecret);
-
-        return sendJson(res, 200, {
-            authenticated: true,
-            user: { username: config.username, role: 'admin' }
-        }, [
-            formatCookie(SESSION_COOKIE_NAME, sessionToken, SESSION_TTL_SEC, secure),
-            formatCookie(RATE_COOKIE_NAME, '', 0, secure)
-        ]);
-    }
-
-    if (pathname === '/api/logout' && method === 'POST') {
-        if (!checkOriginMatchesHost(req)) {
-            return sendJson(res, 403, { error: 'Forbidden cross-origin request.' });
+        if (pathname === '/api/logout' && method === 'POST') {
+            if (!checkOriginMatchesHost(req)) {
+                return sendJson(res, 403, { error: 'Forbidden cross-origin request.' });
+            }
+            return sendJson(res, 200, { ok: true }, [
+                formatCookie(SESSION_COOKIE_NAME, '', 0, secure)
+            ]);
         }
-        return sendJson(res, 200, { ok: true }, [
-            formatCookie(SESSION_COOKIE_NAME, '', 0, secure)
-        ]);
-    }
 
-    if (pathname === '/api/protected' && method === 'GET') {
+        if (pathname === '/api/protected' && method === 'GET') {
+            const user = authenticateSession(req, config);
+            if (!user) {
+                return sendJson(res, 401, { error: 'Authentication required.' });
+            }
+            const resourceKey = String(urlObj.searchParams.get('resource') || '');
+            const entry = Object.prototype.hasOwnProperty.call(ALLOWED_RESOURCES, resourceKey)
+                ? ALLOWED_RESOURCES[resourceKey]
+                : null;
+            if (!entry) {
+                return sendJson(res, 404, { error: 'Resource not found.' });
+            }
+
+            const filePath = path.resolve(PRIVATE_DIR, entry.file);
+            if (!filePath.startsWith(PRIVATE_DIR + path.sep) || !fs.existsSync(filePath)) {
+                return sendJson(res, 404, { error: 'Resource missing.' });
+            }
+
+            if (resourceKey === 'data_peserta.xlsx' && storeConfigured) {
+                try {
+                    const liveWorkbook = await store.readParticipantsWorkbookBuffer(filePath);
+                    setSecurityHeaders(res);
+                    res.statusCode = 200;
+                    res.setHeader('Content-Type', entry.type);
+                    res.setHeader('Content-Disposition', 'attachment; filename="data_peserta.xlsx"');
+                    res.end(liveWorkbook.buffer);
+                    return;
+                } catch (err) {
+                    console.error('Failed to serve live workbook:', err);
+                    return sendJson(res, err.statusCode || 500, { error: err.message || 'Failed to read Excel workbook.' });
+                }
+            }
+
+            setSecurityHeaders(res);
+            res.statusCode = 200;
+            res.setHeader('Content-Type', entry.type);
+            res.end(fs.readFileSync(filePath));
+            return;
+        }
+
         const user = authenticateSession(req, config);
         if (!user) {
             return sendJson(res, 401, { error: 'Authentication required.' });
         }
-        const resourceKey = String(urlObj.searchParams.get('resource') || '');
-        const entry = Object.prototype.hasOwnProperty.call(ALLOWED_RESOURCES, resourceKey)
-            ? ALLOWED_RESOURCES[resourceKey]
-            : null;
-        if (!entry) {
-            return sendJson(res, 404, { error: 'Resource not found.' });
+
+        if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) && !checkOriginMatchesHost(req)) {
+            return sendJson(res, 403, { error: 'Forbidden cross-origin request.' });
         }
 
-        const filePath = path.resolve(PRIVATE_DIR, entry.file);
-        if (!filePath.startsWith(PRIVATE_DIR + path.sep) || !fs.existsSync(filePath)) {
-            return sendJson(res, 404, { error: 'Resource missing.' });
+        if (!storeConfigured) {
+            return sendJson(res, 503, {
+                error: 'Cloud Excel storage is not configured. Create a Vercel Blob Store and set BLOB_READ_WRITE_TOKEN.',
+                code: 'BLOB_NOT_CONFIGURED'
+            });
         }
 
-        setSecurityHeaders(res);
-        res.statusCode = 200;
-        res.setHeader('Content-Type', entry.type);
-        res.end(fs.readFileSync(filePath));
-        return;
-    }
+        try {
+            if (pathname === '/api/sync' && method === 'GET') {
+                const clientEtag = String(urlObj.searchParams.get('etag') || '').trim();
+                const clientPRev = String(urlObj.searchParams.get('pRev') || '').trim();
+                const result = await store.readExamsState({
+                    ifNoneMatch: clientEtag || undefined
+                });
+                if (result.notModified) {
+                    return sendJson(res, 200, {
+                        changed: false,
+                        examsEtag: result.etag || clientEtag
+                    });
+                }
+                const pRevStr = String(result.state.participantsRevision);
+                return sendJson(res, 200, {
+                    changed: true,
+                    exams: result.state.exams,
+                    grades: result.state.grades,
+                    examsEtag: result.etag,
+                    version: result.state.version,
+                    participantsRevision: result.state.participantsRevision,
+                    participantsChanged: Boolean(clientPRev && clientPRev !== pRevStr)
+                });
+            }
 
-    return sendJson(res, 404, { error: 'Endpoint not found.' });
-};
+            if (pathname === '/api/exams' && method === 'GET') {
+                const result = await store.readExamsState();
+                return sendJson(res, 200, {
+                    exams: result.state.exams,
+                    grades: result.state.grades,
+                    examsEtag: result.etag,
+                    version: result.state.version,
+                    participantsRevision: result.state.participantsRevision
+                });
+            }
+
+            if (pathname === '/api/participants' && method === 'GET') {
+                const data = await store.readParticipantsData(PARTICIPANTS_SEED_PATH);
+                return sendJson(res, 200, data);
+            }
+
+            if (pathname === '/api/participants' && method === 'PUT') {
+                const body = await readJsonBody(req, MAX_DATA_BODY_BYTES);
+                const isArray = Array.isArray(body);
+                const rawParticipants = isArray ? body : body?.participants;
+                const out = await store.replaceParticipants(PARTICIPANTS_SEED_PATH, rawParticipants, {
+                    clearAllGrades: !isArray && Boolean(body?.clearAllGrades),
+                    examId: !isArray ? body?.examId : null,
+                    examGrades: !isArray ? body?.examGrades : null
+                });
+                return sendJson(res, 200, {
+                    saved: true,
+                    count: out.participants.length,
+                    participants: out.participants,
+                    etag: out.etag,
+                    participantsRevision: out.examsState.participantsRevision,
+                    exams: out.examsState.exams,
+                    grades: out.examsState.grades,
+                    examsEtag: out.examsEtag
+                });
+            }
+
+            if (pathname === '/api/participants' && method === 'PATCH') {
+                const body = await readJsonBody(req, MAX_DATA_BODY_BYTES);
+                const out = await store.patchParticipants(PARTICIPANTS_SEED_PATH, body);
+                return sendJson(res, 200, {
+                    saved: true,
+                    ...(out.result || {}),
+                    count: out.participants.length,
+                    participants: out.participants,
+                    etag: out.etag,
+                    participantsRevision: out.examsState.participantsRevision,
+                    exams: out.examsState.exams,
+                    grades: out.examsState.grades,
+                    examsEtag: out.examsEtag
+                });
+            }
+
+            if (pathname === '/api/exam-folders' && method === 'POST') {
+                const body = await readJsonBody(req, MAX_DATA_BODY_BYTES);
+                const out = await store.createExam(body);
+                return sendJson(res, 200, {
+                    folderName: out.folderName,
+                    id: out.id,
+                    exam: out.exam,
+                    examsEtag: out.examsEtag
+                });
+            }
+
+            if (pathname === '/api/exam-folders' && method === 'PUT') {
+                const body = await readJsonBody(req, MAX_DATA_BODY_BYTES);
+                const out = await store.updateExam(body);
+                return sendJson(res, 200, {
+                    folderName: out.folderName,
+                    hasReport: out.hasReport,
+                    exam: out.exam,
+                    grades: out.grades,
+                    examsEtag: out.examsEtag
+                });
+            }
+
+            if (pathname === '/api/exam-folders' && method === 'DELETE') {
+                const folderName = urlObj.searchParams.get('folderName') || '';
+                const id = urlObj.searchParams.get('id') || '';
+                const out = await store.deleteExam({ folderName, id });
+                return sendJson(res, 200, {
+                    deleted: true,
+                    folderName: out.folderName,
+                    id: out.id,
+                    examsEtag: out.examsEtag
+                });
+            }
+
+            if (pathname === '/api/exam-grades' && (method === 'PATCH' || method === 'PUT')) {
+                const body = await readJsonBody(req, MAX_DATA_BODY_BYTES);
+                const out = await store.patchExamGrades(body);
+                return sendJson(res, 200, {
+                    saved: true,
+                    examId: out.examId,
+                    grades: out.grades,
+                    examsEtag: out.examsEtag
+                });
+            }
+
+            if (pathname === '/api/exam-results' && method === 'POST') {
+                const folderName = urlObj.searchParams.get('folderName') || '';
+                const fileName = urlObj.searchParams.get('fileName') || '';
+                const rawBuffer = await readRawBody(req, MAX_BINARY_BODY_BYTES);
+                const out = await store.saveExamReportWorkbook(folderName, fileName, rawBuffer);
+                return sendJson(res, 200, out);
+            }
+
+            return sendJson(res, 404, { error: 'Endpoint not found.' });
+        } catch (err) {
+            const statusCode = err.statusCode || 500;
+            if (statusCode >= 500) {
+                console.error(`API error on ${method} ${pathname}:`, err);
+            }
+            return sendJson(res, statusCode, {
+                error: err.message || 'Server request failed.',
+                ...(err.code ? { code: err.code } : {})
+            });
+        }
+    };
+}
+
+const defaultHandler = createHandler(blobStore);
+module.exports = defaultHandler;
+module.exports.createHandler = createHandler;
+module.exports.setSecurityHeaders = setSecurityHeaders;

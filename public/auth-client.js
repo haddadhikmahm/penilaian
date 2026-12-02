@@ -40,10 +40,11 @@
         }
     }
 
-    async function mountAuthenticatedWorkspace(username) {
+    async function mountAuthenticatedWorkspace(username, sessionInfo = null) {
         if (authBootstrapped) return;
         const appRoot = document.getElementById('appProtectedRoot');
         if (!appRoot) return;
+        window.__EVALRANK_SESSION_INFO__ = sessionInfo || null;
 
         const shellRes = await fetch('/api/protected?resource=shell', {
             credentials: 'same-origin',
@@ -87,7 +88,7 @@
         }
 
         if (typeof window.initApp === 'function') {
-            window.initApp();
+            window.initApp(window.__EVALRANK_SESSION_INFO__);
         }
     }
 
@@ -100,7 +101,7 @@
             });
             const data = await res.json().catch(() => ({}));
             if (res.ok && data.authenticated) {
-                await mountAuthenticatedWorkspace(data.user?.username || 'Admin');
+                await mountAuthenticatedWorkspace(data.user?.username || 'Admin', data);
                 return;
             }
             const configNotice = data.configured === false
@@ -146,7 +147,7 @@
             if (passwordInput) passwordInput.value = '';
             sessionStorage.removeItem(AUTH_MSG_KEY);
             setBootState('loading');
-            await mountAuthenticatedWorkspace(data.user?.username || username);
+            await mountAuthenticatedWorkspace(data.user?.username || username, data);
         } catch (error) {
             setBootState('login', error.message || 'Login request failed.');
         } finally {
