@@ -1711,10 +1711,12 @@ function computeRankedList(exam) {
 
 function computeOverallRankedList() {
     const exams = appState.exams || [];
+    const avgPassingScore = exams.length > 0
+        ? formatCleanNumber(exams.reduce((sum, exam) => sum + getExamPassingScore(exam), 0) / exams.length)
+        : 75;
     const list = appState.participants.map(p => {
         let gradedExamCount = 0;
         let scoreSum = 0;
-        let passingSum = 0;
         const perExamScores = {};
 
         exams.forEach(exam => {
@@ -1723,13 +1725,11 @@ function computeOverallRankedList() {
             if (res.isGraded) {
                 gradedExamCount++;
                 scoreSum += res.finalScore;
-                passingSum += res.passingScore;
             }
         });
 
         const isGraded = gradedExamCount > 0;
-        const finalScore = isGraded ? formatCleanNumber(scoreSum / gradedExamCount) : 0;
-        const avgPassingScore = isGraded ? formatCleanNumber(passingSum / gradedExamCount) : 75;
+        const finalScore = isGraded ? formatCleanNumber(scoreSum / exams.length) : 0;
         const isPassed = isGraded ? finalScore >= avgPassingScore : null;
 
         return {
@@ -1934,10 +1934,21 @@ function renderAll() {
 function renderChromeAndMetrics() {
     const exam = getActiveExam();
     const select = document.getElementById('activeExamSelect');
+    const gradingExamSelect = document.getElementById('gradingExamFilter');
     const hasExam = Boolean(exam);
     select.disabled = !hasExam;
     document.getElementById('configureExamBtn').disabled = !hasExam;
     document.getElementById('deleteExamBtn').disabled = !hasExam;
+
+    if (gradingExamSelect) {
+        gradingExamSelect.disabled = !hasExam;
+        gradingExamSelect.innerHTML = hasExam
+            ? appState.exams.map(e => {
+                const badge = getExamScoringMode(e) === 'direct' ? 'Direct Score' : `${e.questionCount} Qs`;
+                return `<option value="${escapeHtml(e.id)}" ${e.id === exam.id ? 'selected' : ''}>${escapeHtml(e.title)} (${badge})</option>`;
+            }).join('')
+            : '<option value="">No Exams</option>';
+    }
 
     if (!exam) {
         select.innerHTML = '<option value="">No Exams</option>';
@@ -2107,7 +2118,6 @@ function renderGradingTable() {
         if (unitFilter !== 'all' && (p.unit || '').trim() !== unitFilter) return false;
 
         const evalRes = evaluateParticipantScore(exam, p.id);
-        if (statusFilter === 'graded') return evalRes.isGraded;
         if (statusFilter === 'passed') return evalRes.isGraded && evalRes.isPassed;
         if (statusFilter === 'failed') return evalRes.isGraded && !evalRes.isPassed;
         if (statusFilter === 'ungraded') return !evalRes.isGraded;
@@ -2118,13 +2128,13 @@ function renderGradingTable() {
     const isDirectMode = mode === 'direct';
 
     thead.innerHTML = `<tr>
-        <th class="py-3 px-4 w-12 text-center">#</th>
-        <th class="py-3 px-4 min-w-[145px]">Personnel ID</th>
-        <th class="py-3 px-4 min-w-[100px]">Military Rank</th>
-        <th class="py-3 px-4 min-w-[190px]">Full Name</th>
-        <th class="py-3 px-4 min-w-[155px]">Unit</th>
-        <th class="py-3 px-4 text-center min-w-[225px]">${isDirectMode ? 'Direct Score (0–100)' : 'Correct Answers'}</th>
-        <th class="py-3 px-4 text-right min-w-[165px]">Final Score (0–100)</th>
+        <th class="py-3 px-2 w-8 text-center">#</th>
+        <th class="py-3 px-2 min-w-[110px]">Personnel ID</th>
+        <th class="py-3 px-2 min-w-[80px]">Military Rank</th>
+        <th class="py-3 px-2 min-w-[140px]">Full Name</th>
+        <th class="py-3 px-2 min-w-[95px]">Unit</th>
+        <th class="py-3 px-2 text-center min-w-[180px]">${isDirectMode ? 'Direct Score (0–100)' : 'Correct Answers'}</th>
+        <th class="py-3 px-2 text-right min-w-[125px]">Final Score (0–100)</th>
     </tr>`;
 
     if (filteredParticipants.length === 0) {
@@ -2143,10 +2153,10 @@ function renderGradingTable() {
         if (isDirectMode) {
             const directVal = (record.directScore !== undefined && record.directScore !== null) ? record.directScore : '';
             inputCellHtml = `
-                <div class="inline-flex items-center gap-1.5">
+                <div class="inline-flex items-center gap-1">
                     <button type="button" id="btn-dec-${p.id}" onclick="adjustDirectScore('${p.id}', -1)" title="Decrease by 1"
                         ${directVal === '' || Number(directVal) <= 0 ? 'disabled' : ''}
-                        class="w-8 h-8 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 active:bg-slate-200 disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-slate-50 text-slate-700 font-bold flex items-center justify-center transition cursor-pointer">−</button>
+                        class="w-7 h-7 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 active:bg-slate-200 disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-slate-50 text-slate-700 font-bold flex items-center justify-center transition cursor-pointer">−</button>
                     <input type="number" step="any" min="0" max="100"
                         id="input-direct-${p.id}"
                         data-field="direct"
@@ -2154,18 +2164,18 @@ function renderGradingTable() {
                         oninput="updateDirectScore('${p.id}', this.value, this)"
                         onkeydown="handleGridKeydown(event, this)"
                         placeholder="-"
-                        class="grade-input grade-input-direct w-24 h-8 text-center text-xs sm:text-sm font-mono font-bold rounded-lg border border-slate-200 bg-white focus:border-brand-600 focus:ring-2 focus:ring-brand-600/15 outline-none transition">
+                        class="grade-input grade-input-direct w-20 h-7 text-center text-xs sm:text-sm font-mono font-bold rounded-lg border border-slate-200 bg-white focus:border-brand-600 focus:ring-2 focus:ring-brand-600/15 outline-none transition">
                     <button type="button" id="btn-inc-${p.id}" onclick="adjustDirectScore('${p.id}', 1)" title="Increase by 1"
                         ${directVal !== '' && Number(directVal) >= 100 ? 'disabled' : ''}
-                        class="w-8 h-8 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 active:bg-slate-200 disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-slate-50 text-slate-700 font-bold flex items-center justify-center transition cursor-pointer">+</button>
+                        class="w-7 h-7 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 active:bg-slate-200 disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-slate-50 text-slate-700 font-bold flex items-center justify-center transition cursor-pointer">+</button>
                 </div>`;
         } else {
             const correctVal = (record.correctCount !== undefined && record.correctCount !== null) ? record.correctCount : '';
             inputCellHtml = `
-                <div class="inline-flex items-center gap-1.5 whitespace-nowrap">
+                <div class="inline-flex items-center gap-1 whitespace-nowrap">
                     <button type="button" id="btn-dec-${p.id}" onclick="adjustCorrectCount('${p.id}', -1)" title="Decrease by 1"
                         ${correctVal === '' || Number(correctVal) <= 0 ? 'disabled' : ''}
-                        class="w-8 h-8 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 active:bg-slate-200 disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-slate-50 text-slate-700 font-bold flex items-center justify-center transition cursor-pointer">−</button>
+                        class="w-7 h-7 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 active:bg-slate-200 disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-slate-50 text-slate-700 font-bold flex items-center justify-center transition cursor-pointer">−</button>
                     <input type="number" step="any" min="0" max="${exam.questionCount}"
                         id="input-correct-${p.id}"
                         data-field="correct"
@@ -2173,34 +2183,34 @@ function renderGradingTable() {
                         oninput="updateCorrectScore('${p.id}', this.value, this)"
                         onkeydown="handleGridKeydown(event, this)"
                         placeholder="-"
-                        class="grade-input grade-input-correct w-20 h-8 text-center text-xs sm:text-sm font-mono font-bold rounded-lg border border-slate-200 bg-white focus:border-brand-600 focus:ring-2 focus:ring-brand-600/15 outline-none transition">
+                        class="grade-input grade-input-correct w-16 h-7 text-center text-xs sm:text-sm font-mono font-bold rounded-lg border border-slate-200 bg-white focus:border-brand-600 focus:ring-2 focus:ring-brand-600/15 outline-none transition">
                     <button type="button" id="btn-inc-${p.id}" onclick="adjustCorrectCount('${p.id}', 1)" title="Increase by 1"
                         ${correctVal !== '' && Number(correctVal) >= exam.questionCount ? 'disabled' : ''}
-                        class="w-8 h-8 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 active:bg-slate-200 disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-slate-50 text-slate-700 font-bold flex items-center justify-center transition cursor-pointer">+</button>
-                    <span class="text-xs font-mono text-slate-400 ml-1">/ ${exam.questionCount}</span>
+                        class="w-7 h-7 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 active:bg-slate-200 disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-slate-50 text-slate-700 font-bold flex items-center justify-center transition cursor-pointer">+</button>
+                    <span class="text-[11px] font-mono text-slate-400">/ ${exam.questionCount}</span>
                 </div>`;
         }
 
         return `<tr class="hover:bg-slate-50/90 transition">
-            <td class="py-3 px-4 text-center text-xs font-mono font-medium text-slate-400">${idx + 1}</td>
-            <td class="py-3 px-4 font-mono tabular-nums text-xs font-medium text-slate-700 whitespace-nowrap">${escapeHtml(p.nrp || '-')}</td>
-            <td class="py-3 px-4 text-xs whitespace-nowrap">
+            <td class="py-3 px-2 text-center text-xs font-mono font-medium text-slate-400">${idx + 1}</td>
+            <td class="py-3 px-2 font-mono tabular-nums text-xs font-medium text-slate-700 whitespace-nowrap">${escapeHtml(p.nrp || '-')}</td>
+            <td class="py-3 px-2 text-xs whitespace-nowrap">
                 ${p.rank ? `<span class="inline-flex items-center px-2 py-0.5 rounded-md bg-brand-50 text-brand-700 border border-brand-200/70 font-semibold">${escapeHtml(p.rank)}</span>` : '<span class="text-slate-400">-</span>'}
             </td>
-            <td class="py-3 px-4 font-semibold text-slate-900 leading-snug">${escapeHtml(p.name)}</td>
-            <td class="py-3 px-4 text-xs font-medium text-slate-600 whitespace-nowrap">
+            <td class="py-3 px-2 font-semibold text-slate-900 leading-snug">${escapeHtml(p.name)}</td>
+            <td class="py-3 px-2 text-xs font-medium text-slate-600 whitespace-nowrap">
                 ${p.unit ? `<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-slate-100 text-slate-700 border border-slate-200/80">${escapeHtml(p.unit)}</span>` : '<span class="text-slate-400">-</span>'}
             </td>
-            <td class="py-3 px-4 text-center">${inputCellHtml}</td>
-            <td class="py-3 px-4 text-right">
-                <div class="inline-flex flex-col items-end min-w-[110px]">
-                    <div class="flex items-center gap-1.5">
-                        <span id="pass-badge-${p.id}">${renderPassBadgeHtml(evalRes.status)}</span>
+            <td class="py-3 px-2 text-center">${inputCellHtml}</td>
+            <td class="py-3 px-2">
+                <div class="flex flex-col w-full">
+                    <div class="flex items-center justify-between gap-2 w-full">
+                        <span id="pass-badge-${p.id}" class="shrink-0">${renderPassBadgeHtml(evalRes.status)}</span>
                         <span id="final-score-${p.id}" class="font-mono tabular-nums font-bold text-sm sm:text-base ${!evalRes.isGraded ? 'text-slate-300' : (evalRes.isPassed ? 'text-emerald-700' : 'text-rose-600')}">
                             ${evalRes.isGraded ? evalRes.finalScore : '—'}
                         </span>
                     </div>
-                    <div class="w-24 h-1.5 bg-slate-100 rounded-full overflow-hidden mt-1 border border-slate-200/50">
+                    <div class="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden mt-1 border border-slate-200/50">
                         <div id="score-bar-${p.id}" class="h-full rounded-full transition-all duration-200 ${!evalRes.isGraded ? 'bg-transparent' : (evalRes.isPassed ? 'bg-emerald-600' : 'bg-rose-500')}" style="width: ${barWidth}%"></div>
                     </div>
                 </div>
@@ -2437,7 +2447,7 @@ function renderRankingTab() {
     const rankingThead = document.getElementById('rankingTableHead');
     const isDirectMode = !isOverallMode && selectedExam ? getExamScoringMode(selectedExam) === 'direct' : false;
     const middleColLabel = isOverallMode ? 'Exams Graded' : 'Correct';
-    const colSpan = isDirectMode ? 7 : 8;
+    const colSpan = isDirectMode ? 8 : 9;
 
     if (rankingThead) {
         rankingThead.innerHTML = `<tr>
@@ -2445,7 +2455,8 @@ function renderRankingTab() {
             <th class="py-3 px-4 min-w-[145px]">Personnel ID</th>
             <th class="py-3 px-4 min-w-[100px]">Military Rank</th>
             <th class="py-3 px-4 min-w-[190px]">Full Name</th>
-            <th class="py-3 px-4 min-w-[155px]">Unit</th>
+            <th class="py-3 px-4 min-w-[140px]">Unit</th>
+            <th class="py-3 px-2 text-left min-w-[120px] whitespace-nowrap">Passing Score</th>
             ${isDirectMode ? '' : `<th class="py-3 px-4 text-center">${middleColLabel}</th>`}
             <th class="py-3 px-4 text-right">${isOverallMode ? 'Average' : 'Final Score'}</th>
             <th class="py-3 px-4 text-center">Status</th>
@@ -2610,6 +2621,7 @@ function renderRankingTab() {
             <td class="py-3 px-4 text-xs font-medium text-slate-600 whitespace-nowrap">
                 ${item.unit ? `<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-slate-100 text-slate-700 border border-slate-200/80">${escapeHtml(item.unit)}</span>` : '<span class="text-slate-400">-</span>'}
             </td>
+            <td class="py-3 px-2 text-left font-mono tabular-nums text-xs font-semibold text-slate-600 whitespace-nowrap">${item.passingScore}</td>
             ${isDirectMode ? '' : `<td class="py-3 px-4 text-center font-mono text-xs font-medium text-slate-600">${item.detailText}</td>`}
             <td class="py-3 px-4 text-right font-mono tabular-nums font-bold text-sm sm:text-base ${!item.isGraded ? 'text-slate-400' : (item.isPassed ? 'text-emerald-700' : 'text-rose-600')}">
                 ${item.isGraded ? item.finalScore : '—'}
@@ -4667,10 +4679,7 @@ async function exportOverallResultsToExcel() {
         const examRange = `${firstExamCol}${r}:${lastExamCol}${r}`;
         const rankFormula = `IF(ISNUMBER(${avgScoreCol}${r}),COUNTIF($${avgScoreCol}$${firstDataRow}:$${avgScoreCol}$${lastDataRow},">"&${avgScoreCol}${r})+1,"-")`;
         const examsGradedFormula = `COUNT(${examRange})&" / ${examsCount}"`;
-        const avgFormula = `IF(COUNT(${examRange})>0,ROUND(AVERAGE(${examRange}),2),"-")`;
-        const passingFormula = examTabRefs.length > 0
-            ? `IF(COUNT(${examRange})>0,ROUND((${examTabRefs.map((exRef, exIdx) => `IF(ISNUMBER(${encodeExcelCol(5 + exIdx)}${r}),${exRef.quoteName}!$B$${exRef.passingRowNum},0)`).join('+')})/COUNT(${examRange}),2),"-")`
-            : null;
+        const avgFormula = `IF(COUNT(${examRange})>0,ROUND(SUM(${examRange})/${examsCount},2),"-")`;
         const statusFormula = `IF(ISNUMBER(${avgScoreCol}${r}),IF(${avgScoreCol}${r}>=${passingCol}${r},"Passed","Failed"),"Pending")`;
 
         const examScoreCells = appState.exams.map((e, exIdx) => {
@@ -4693,9 +4702,7 @@ async function exportOverallResultsToExcel() {
             ...examScoreCells,
             { value: item.detailText, style: isAlt ? 'dataTextCenterAlt' : 'dataTextCenter', type: 'string', formula: examsGradedFormula },
             buildScoreCellSpec(item.isGraded, item.finalScore, item.isPassed, isAlt, false, avgFormula),
-            item.isGraded
-                ? { value: item.passingScore, style: 'passingRef', type: 'number', ...(passingFormula ? { formula: passingFormula } : {}) }
-                : { value: '-', style: isAlt ? 'dataMutedAlt' : 'dataMuted', type: 'string', ...(passingFormula ? { formula: passingFormula } : {}) },
+            { value: item.passingScore, style: 'passingRef', type: 'number', ...(avgPassingFormula ? { formula: avgPassingFormula } : {}) },
             buildStatusCellSpec(item.status, statusFormula)
         ];
     });
