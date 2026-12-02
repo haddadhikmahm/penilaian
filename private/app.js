@@ -4884,6 +4884,11 @@ function setupModalListeners() {
 
                     let renameResult;
                     try {
+                        await flushExamGradesSave(editId);
+                        await examGradesWriteQueue;
+                        if (dirtyGradeEntries.get(editId)?.size) {
+                            throw new Error('Pending grade changes could not be saved. Please try again.');
+                        }
                         renameResult = await renameExamFolder(oldFolderName, updatedExamDraft, updatedGrades);
                     } catch (error) {
                         console.error('Unable to update exam folder:', error);
