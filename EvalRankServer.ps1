@@ -949,7 +949,7 @@ function Build-ExamMetaObject($examInput, [string]$fallbackName, $gradesObj) {
             }
         }
     }
-    if ($isCatMode -and $examInput.categories) {
+    if ($isCatMode -and $null -ne $examInput.categories) {
         $meta.categories = @($examInput.categories)
         $meta.categoryInputMode = $catInputMode
         $meta.requireAllCategoriesPass = if ($null -ne $examInput.requireAllCategoriesPass) { [bool]$examInput.requireAllCategoriesPass } else { ($examMode -eq 'entryTest') }
@@ -1791,8 +1791,10 @@ try {
                         } catch {}
                     }
                     if ($method -eq 'PATCH' -and $existingMeta -and $payload.exam -and $payload.exam.scoringMode) {
-                        $srvMode = if ($existingMeta.scoringMode -eq 'direct') { 'direct' } else { 'questions' }
-                        $cliMode = if ($payload.exam.scoringMode -eq 'direct') { 'direct' } else { 'questions' }
+                        $srvRawMode = [string]$existingMeta.scoringMode
+                        $srvMode = if ($srvRawMode -eq 'direct') { 'direct' } elseif ($srvRawMode -in @('category', 'entryTest', 'englishTest', 'finalTest')) { 'category' } else { 'questions' }
+                        $cliRawMode = [string]$payload.exam.scoringMode
+                        $cliMode = if ($cliRawMode -eq 'direct') { 'direct' } elseif ($cliRawMode -in @('category', 'entryTest', 'englishTest', 'finalTest')) { 'category' } else { 'questions' }
                         if ($srvMode -ne $cliMode) {
                             Send-Json $context 409 @{ error = 'Exam scoring mode was changed on another device.'; code = 'EXAM_MODE_CHANGED' }
                             continue

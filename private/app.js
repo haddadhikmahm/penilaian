@@ -721,23 +721,46 @@ function applyRemoteExamsState(remoteExams, remoteGrades, silent = true, remoteB
             const activeInputId = activeEl.id;
             const examGrades = appState.grades[activeExam.id] || {};
             const mode = getExamScoringMode(activeExam);
-            const field = mode === 'direct' ? 'directScore' : 'correctCount';
-            const prefix = mode === 'direct' ? 'input-direct-' : 'input-correct-';
+            if (isCategoryScoringMode(mode)) {
+                const cats = activeExam.categories || [];
+                appState.participants.forEach(p => {
+                    if (dirtyGradeEntries.get(activeExam.id)?.has(p.id)) return;
+                    const counts = examGrades[p.id]?.categoryCorrectCounts || {};
+                    let updatedRow = false;
+                    cats.forEach(category => {
+                        const inputId = `input-entry-${category.id}-${p.id}`;
+                        if (inputId === activeInputId) return;
+                        const inputEl = document.getElementById(inputId);
+                        if (inputEl) {
+                            const val = counts[category.id];
+                            const nextVal = (val !== null && val !== undefined) ? String(val) : '';
+                            if (inputEl.value !== nextVal) {
+                                inputEl.value = nextVal;
+                            }
+                            updatedRow = true;
+                        }
+                    });
+                    if (updatedRow) updateRowDisplayOnly(activeExam, p.id);
+                });
+            } else {
+                const field = mode === 'direct' ? 'directScore' : 'correctCount';
+                const prefix = mode === 'direct' ? 'input-direct-' : 'input-correct-';
 
-            appState.participants.forEach(p => {
-                const inputId = `${prefix}${p.id}`;
-                if (inputId === activeInputId) return;
-                if (dirtyGradeEntries.get(activeExam.id)?.has(p.id)) return;
-                const inputEl = document.getElementById(inputId);
-                if (inputEl) {
-                    const rec = examGrades[p.id];
-                    const nextVal = (rec && rec[field] !== null && rec[field] !== undefined) ? String(rec[field]) : '';
-                    if (inputEl.value !== nextVal) {
-                        inputEl.value = nextVal;
+                appState.participants.forEach(p => {
+                    const inputId = `${prefix}${p.id}`;
+                    if (inputId === activeInputId) return;
+                    if (dirtyGradeEntries.get(activeExam.id)?.has(p.id)) return;
+                    const inputEl = document.getElementById(inputId);
+                    if (inputEl) {
+                        const rec = examGrades[p.id];
+                        const nextVal = (rec && rec[field] !== null && rec[field] !== undefined) ? String(rec[field]) : '';
+                        if (inputEl.value !== nextVal) {
+                            inputEl.value = nextVal;
+                        }
+                        updateRowDisplayOnly(activeExam, p.id);
                     }
-                    updateRowDisplayOnly(activeExam, p.id);
-                }
-            });
+                });
+            }
             renderChromeAndMetrics();
             return true;
         }
@@ -3437,7 +3460,7 @@ function renderGradingTable() {
     </tr>`;
 
     if (filteredParticipants.length === 0) {
-        const emptyMsg = scopedParticipants.length === 0
+        const emptyMsg = getParticipantsForExam(exam).length === 0
             ? 'No participants belong to this exam’s selected Batch/Unit scope.'
             : 'No participants match your search or filter criteria.';
         tbody.innerHTML = `<tr><td colspan="${gradingColSpan}" class="py-10 text-center text-slate-500 text-xs sm:text-sm">${emptyMsg}</td></tr>`;
