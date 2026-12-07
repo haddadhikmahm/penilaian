@@ -4430,6 +4430,7 @@ function exportParticipantRowsToWorkbook(rows, filename) {
         'full name': 32,
         'military rank': 20,
         'personnel id': 26,
+        'position': 24,
         'batch': 16,
         'unit': 24
     };
@@ -4440,24 +4441,44 @@ function exportParticipantRowsToWorkbook(rows, filename) {
 }
 
 function downloadParticipantTemplate() {
-    const templateData = [
-        {
-            'Personnel ID': '531850',
-            'Full Name': 'John Anderson',
-            'Military Rank': 'Lt. Col.',
-            'Batch': 'Batch 1',
-            'Unit': 'Tegal'
-        },
-        {
-            'Personnel ID': '3125104030562829',
-            'Full Name': 'David Miller',
-            'Military Rank': 'Pvt.',
-            'Batch': 'Batch 1',
-            'Unit': 'Ranai'
-        }
-    ];
+    const sorted = sortByRank(appState.participants || []);
+    const templateData = sorted.length > 0
+        ? sorted.map((p, index) => ({
+            'No': index + 1,
+            'Personnel ID': String(p.nrp || ''),
+            'Full Name': p.name || '',
+            'Military Rank': p.rank || '',
+            'Position': p.position || '',
+            'Batch': getParticipantBatch(p) || '',
+            'Unit': p.unit || ''
+        }))
+        : [
+            {
+                'No': 1,
+                'Personnel ID': '531850',
+                'Full Name': 'John Anderson',
+                'Military Rank': 'Lt. Col.',
+                'Position': 'Squadron Commander',
+                'Batch': '1',
+                'Unit': 'Tegal'
+            },
+            {
+                'No': 2,
+                'Personnel ID': '',
+                'Full Name': 'David Miller',
+                'Military Rank': 'Pratu',
+                'Position': 'Operator',
+                'Batch': '1',
+                'Unit': 'Ranai'
+            }
+        ];
     exportParticipantRowsToWorkbook(templateData, 'Participant_Import_Template.xlsx');
-    showToast('Sample Excel template downloaded.', 'success');
+    showToast(
+        sorted.length > 0
+            ? `Downloaded participant template with ${sorted.length} registered participants.`
+            : 'Sample Excel template downloaded.',
+        'success'
+    );
 }
 
 function exportParticipantsToExcel() {
@@ -5451,8 +5472,8 @@ function updateImportScoreModeUI(mode) {
 
     if (helpText) {
         helpText.textContent = isCatMode
-            ? 'Use the downloaded template to preserve category settings. Provide at least one of personnel_id or full_name (name must match exactly).'
-            : 'Provide at least one of personnel_id or full_name (Full Name must match a registered participant exactly).';
+            ? 'Downloaded template already includes complete participant rows (No, personnel_id, military_rank, full_name, batch, unit). Provide at least one of personnel_id or full_name (name must match exactly).'
+            : 'Downloaded template already includes complete participant rows (No, personnel_id, military_rank, full_name, batch, unit). Provide at least one of personnel_id or full_name (name must match exactly).';
     }
     const categories = isCatMode
         ? (activeExam && isCategoryScoringMode(getExamScoringMode(activeExam)) && getCategoryInputMode(activeExam) === catInputMode
@@ -5566,74 +5587,145 @@ function downloadScoreImportTemplate() {
         ? (document.querySelector('input[name="importCategoryInputMode"]:checked')?.value === 'direct' ? 'direct' : 'questions')
         : 'questions';
     const activeExam = getActiveExam();
-    const activeSupportsImport = activeExam && !isCategoryScoringMode(getExamScoringMode(activeExam));
+    const isNewExamTarget = Boolean(document.getElementById('importScoreTargetNewRadio')?.checked);
+    const useActiveExam = Boolean(activeExam && !isNewExamTarget);
+    const activeExamMode = activeExam ? getExamScoringMode(activeExam) : '';
+    const activeSupportsImport = useActiveExam && !isCategoryScoringMode(activeExamMode);
     const totalQ = activeSupportsImport && activeExam.questionCount ? activeExam.questionCount : 44;
-    const batchFilterVal = document.getElementById('gradingBatchFilter')?.value || '';
-    const isBatch1Template = (activeExam && isBatch1OnlyScope(activeExam.targetBatches)) || isBatch1Label(batchFilterVal);
+
+    const batchFilterVal = document.getElementById('gradingBatchFilter')?.value || 'all';
+    const unitFilterVal = document.getElementById('gradingSatradFilter')?.value || 'all';
+    const baseParticipants = useActiveExam ? getParticipantsForExam(activeExam) : (appState.participants || []);
+    const filteredParticipants = baseParticipants.filter(p => {
+        const pBatch = getParticipantBatch(p);
+        if (batchFilterVal === '__unassigned__') {
+            if (pBatch) return false;
+        } else if (batchFilterVal && batchFilterVal !== 'all' && pBatch.toLowerCase() !== batchFilterVal.toLowerCase()) {
+            return false;
+        }
+        if (unitFilterVal && unitFilterVal !== 'all' && String(p.unit || '').trim().toLowerCase() !== unitFilterVal.toLowerCase()) {
+            return false;
+        }
+        return true;
+    });
+    const scopedParticipants = filteredParticipants.length > 0 ? filteredParticipants : baseParticipants;
+    const participants = sortByRank(scopedParticipants);
+
+    const participantsBatch1Only = participants.length > 0 && participants.every(p => isBatch1Label(getParticipantBatch(p)));
+    const isBatch1Template = (useActiveExam && isBatch1OnlyScope(activeExam.targetBatches)) || isBatch1Label(batchFilterVal) || participantsBatch1Only;
     const activePassingVal = activeSupportsImport ? getExamPassingScore(activeExam) : (isBatch1Template ? null : 75);
     const passing = activePassingVal !== null && activePassingVal !== undefined ? activePassingVal : '';
+    const activeCategoriesMatch = Boolean(
+        useActiveExam &&
+        isCategoryScoringMode(activeExamMode) &&
+        getCategoryInputMode(activeExam) === catInputMode
+    );
     const entryCategories = isCatMode
-        ? (activeExam && isCategoryScoringMode(getExamScoringMode(activeExam)) && getCategoryInputMode(activeExam) === catInputMode
+        ? (activeCategoriesMatch
             ? (activeExam.categories || [])
             : getDefaultCategoriesForMode(catInputMode === 'direct' ? 'direct' : 'questions', catInputMode))
         : [];
-    const templateParticipants = activeExam ? getParticipantsForExam(activeExam) : appState.participants;
-    const participants = sortByRank(templateParticipants);
+
+    const existingExamGrades = useActiveExam ? (appState.grades?.[activeExam.id] || {}) : {};
+    const canPrefillSingleScore = Boolean(useActiveExam && !isCatMode && activeExamMode === mode);
+    const canPrefillCategoryScore = Boolean(useActiveExam && isCatMode && activeCategoriesMatch);
+
     const templateRowsInput = participants.length > 0
         ? participants.map(p => ({
+            id: p.id,
             nrp: String(p.nrp || '').trim(),
-            name: String(p.name || '').trim()
+            rank: String(p.rank || '').trim(),
+            name: String(p.name || '').trim(),
+            batch: getParticipantBatch(p) || '',
+            unit: String(p.unit || '').trim()
         })).filter(entry => entry.nrp || entry.name)
         : [
-            { nrp: '531850', name: 'John Anderson' },
-            { nrp: '', name: 'David Miller' }
+            { id: '', nrp: '531850', rank: 'Lt. Col.', name: 'John Anderson', batch: '1', unit: 'Tegal' },
+            { id: '', nrp: '', rank: 'Pratu', name: 'David Miller', batch: '1', unit: 'Ranai' }
         ];
 
-    const rows = templateRowsInput.map((entry, idx) => (
-        mode === 'questions'
-            ? {
+    const rows = templateRowsInput.map((entry, idx) => {
+        const rec = entry.id ? (existingExamGrades[entry.id] || null) : null;
+        if (mode === 'questions') {
+            const prefill = canPrefillSingleScore && rec && rec.correctCount !== null && rec.correctCount !== undefined
+                ? rec.correctCount
+                : (participants.length > 0 ? '' : (idx === 0 ? 40 : 32));
+            return {
+                No: idx + 1,
                 personnel_id: entry.nrp,
+                military_rank: entry.rank,
                 full_name: entry.name,
+                batch: entry.batch,
+                unit: entry.unit,
                 total_question: totalQ,
                 passing_score: passing,
-                'Correct Answers': participants.length > 0 ? '' : (idx === 0 ? 40 : 32)
-            }
-            : isCatMode
-                ? Object.fromEntries([
-                    ['personnel_id', entry.nrp],
-                    ['full_name', entry.name],
-                    ...entryCategories.map((category, categoryIndex) => {
-                        const nameSlug = normalizeScoreHeaderKey(category.name) || `category_${categoryIndex + 1}`;
-                        if (catInputMode === 'direct') {
-                            const passStr = String(!isNaN(parseFloat(category.passingScore)) ? category.passingScore : 75).replace('.', '_');
-                            return [`direct_category_${categoryIndex + 1}_passing_${passStr}_name_${nameSlug}`, ''];
-                        }
-                        const header = `entry_category_${categoryIndex + 1}_total_${category.totalQuestions}_min_${category.minCorrect}_name_${nameSlug}`;
-                        return [header, ''];
-                    })
-                ])
-                : {
-                    personnel_id: entry.nrp,
-                    full_name: entry.name,
-                    passing_score: passing,
-                    score: participants.length > 0 ? '' : (idx === 0 ? 88 : 70)
-                }
-    ));
+                'Correct Answers': prefill
+            };
+        }
+        if (isCatMode) {
+            return Object.fromEntries([
+                ['No', idx + 1],
+                ['personnel_id', entry.nrp],
+                ['military_rank', entry.rank],
+                ['full_name', entry.name],
+                ['batch', entry.batch],
+                ['unit', entry.unit],
+                ...entryCategories.map((category, categoryIndex) => {
+                    const nameSlug = normalizeScoreHeaderKey(category.name) || `category_${categoryIndex + 1}`;
+                    const catVal = canPrefillCategoryScore && rec?.categoryCorrectCounts
+                        ? rec.categoryCorrectCounts[category.id]
+                        : null;
+                    const cellVal = (catVal !== null && catVal !== undefined) ? catVal : '';
+                    if (catInputMode === 'direct') {
+                        const passStr = String(!isNaN(parseFloat(category.passingScore)) ? category.passingScore : 75).replace('.', '_');
+                        return [`direct_category_${categoryIndex + 1}_passing_${passStr}_name_${nameSlug}`, cellVal];
+                    }
+                    const header = `entry_category_${categoryIndex + 1}_total_${category.totalQuestions}_min_${category.minCorrect}_name_${nameSlug}`;
+                    return [header, cellVal];
+                })
+            ]);
+        }
+        const prefillDirect = canPrefillSingleScore && rec && rec.directScore !== null && rec.directScore !== undefined
+            ? rec.directScore
+            : (participants.length > 0 ? '' : (idx === 0 ? 88 : 70));
+        return {
+            No: idx + 1,
+            personnel_id: entry.nrp,
+            military_rank: entry.rank,
+            full_name: entry.name,
+            batch: entry.batch,
+            unit: entry.unit,
+            passing_score: passing,
+            score: prefillDirect
+        };
+    });
 
     const ws = XLSX.utils.json_to_sheet(rows);
-    for (let r = 1; r <= rows.length; r++) {
-        const addr = `A${r + 1}`;
-        if (ws[addr]) {
-            ws[addr].t = 's';
-            ws[addr].z = '@';
-            ws[addr].v = String(ws[addr].v ?? '');
+    const headers = Object.keys(rows[0] || {});
+    const nrpColIdx = headers.indexOf('personnel_id');
+    if (nrpColIdx !== -1) {
+        for (let r = 1; r <= rows.length; r++) {
+            const addr = XLSX.utils.encode_cell({ r, c: nrpColIdx });
+            if (ws[addr]) {
+                ws[addr].t = 's';
+                ws[addr].z = '@';
+                ws[addr].v = String(ws[addr].v ?? '');
+            }
         }
     }
-    ws['!cols'] = mode === 'questions'
-        ? [{ wch: 24 }, { wch: 28 }, { wch: 16 }, { wch: 16 }, { wch: 18 }]
-        : (isCatMode
-            ? [{ wch: 24 }, { wch: 28 }, ...entryCategories.map(() => ({ wch: 20 }))]
-            : [{ wch: 24 }, { wch: 28 }, { wch: 16 }, { wch: 14 }]);
+    const colWidths = {
+        No: 6,
+        personnel_id: 22,
+        military_rank: 18,
+        full_name: 30,
+        batch: 14,
+        unit: 20,
+        total_question: 16,
+        passing_score: 16,
+        'Correct Answers': 18,
+        score: 14
+    };
+    ws['!cols'] = headers.map(h => ({ wch: colWidths[h] || 24 }));
 
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'Scores');
@@ -5643,7 +5735,7 @@ function downloadScoreImportTemplate() {
             ? (catInputMode === 'direct' ? 'Direct_Category_Score_Import_Template.xlsx' : 'Category_Score_Import_Template.xlsx')
             : 'Direct_Score_Import_Template.xlsx');
     XLSX.writeFile(wb, fileName);
-    showToast(`Downloaded ${fileName}.`, 'success');
+    showToast(`Downloaded ${fileName} (${rows.length} rows).`, 'success');
 }
 
 async function applyParsedExamScoresImport({ parsed, targetMode, examTitle }) {
