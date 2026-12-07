@@ -1,26 +1,15 @@
-    <!-- Toast Notification Container -->
-    <div id="toastContainer" class="fixed bottom-5 right-5 z-50 flex flex-col gap-2 max-w-sm w-full pointer-events-none px-4 sm:px-0"></div>
-
-    <!-- Mobile Sidebar Backdrop -->
-    <div id="sidebarBackdrop" onclick="closeMobileSidebar()" class="fixed inset-0 bg-slate-900/40 backdrop-blur-[2px] z-30 hidden lg:hidden transition-opacity"></div>
-
-    <!-- Left Vertical Enterprise Sidebar (240px Desktop / Collapsible Drawer Mobile) -->
-    <aside id="appSidebar" class="fixed inset-y-0 left-0 z-40 w-[240px] bg-white border-r border-slate-200 flex flex-col justify-between transform -translate-x-full lg:translate-x-0 transition-transform duration-200 ease-out">
+    <!-- Left Vertical Enterprise Sidebar (Desktop >= lg only; Mobile uses Bottom Bar + Slide-up Sheet) -->
+    <aside id="appSidebar" class="hidden lg:flex fixed inset-y-0 left-0 z-40 w-[240px] bg-white border-r border-slate-200 flex-col justify-between">
         <div class="flex flex-col flex-1 overflow-y-auto">
             <!-- Brand Header -->
             <div class="h-16 px-4 border-b border-slate-200/80 flex items-center justify-between shrink-0">
                 <div class="flex items-center gap-2.5">
-                    <div class="w-8 h-8 rounded-lg bg-brand-600 text-white flex items-center justify-center shadow-xs">
-                        <i data-lucide="radar" class="w-4 h-4"></i>
-                    </div>
+                    <img src="/logo.png" alt="Logo TNI AU" class="w-9 h-9 object-contain shrink-0">
                     <div>
                         <div class="text-sm font-bold tracking-tight text-slate-900 leading-none">Preliminary <span class="text-brand-600">Assessment</span></div>
                         <div class="text-[10px] font-semibold tracking-wider text-slate-400 uppercase mt-1">Score & Ranking Portal</div>
                     </div>
                 </div>
-                <button onclick="closeMobileSidebar()" class="lg:hidden p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer">
-                    <i data-lucide="x" class="w-4 h-4"></i>
-                </button>
             </div>
 
             <!-- Active Exam Switcher Widget -->
@@ -37,7 +26,7 @@
                     </div>
                 </div>
                 <div class="relative">
-                    <select id="activeExamSelect" onchange="handleExamSwitch(this.value)"
+                    <select id="activeExamSelect" onchange="handleExamSwitch(this.value, true)"
                         class="w-full appearance-none bg-white border border-slate-200 hover:border-slate-300 rounded-lg pl-2.5 pr-7 py-2 text-xs font-semibold text-slate-800 shadow-2xs focus:outline-none focus:border-brand-600 focus:ring-2 focus:ring-brand-600/15 transition cursor-pointer truncate">
                     </select>
                     <i data-lucide="chevrons-up-down" class="w-3.5 h-3.5 text-slate-400 absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none"></i>
@@ -57,7 +46,6 @@
                         <i data-lucide="edit-3" class="w-4 h-4 text-brand-600"></i>
                         <span>Score Entry</span>
                     </span>
-                    <span id="sidebar-badge-graded" class="px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold bg-white text-brand-700 border border-brand-200/80">0/0</span>
                 </button>
 
                 <button onclick="switchTab('ranking')" id="nav-btn-ranking"
@@ -106,27 +94,17 @@
         <!-- Top Sticky Workspace Header Bar -->
         <header class="sticky top-0 z-20 bg-white/90 backdrop-blur-md border-b border-slate-200">
             <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
-                <!-- Left: Mobile Trigger + Exam Title + Question Badge + Progress -->
+                <!-- Left: Mobile Brand Icon + Project Title -->
                 <div class="flex items-center gap-3 min-w-0">
-                    <button onclick="openMobileSidebar()" class="lg:hidden p-2 -ml-2 rounded-lg text-slate-600 hover:bg-slate-100 cursor-pointer" aria-label="Open Navigation">
-                        <i data-lucide="menu" class="w-5 h-5"></i>
-                    </button>
+                    <img src="/logo.png" alt="Logo TNI AU" class="lg:hidden w-9 h-9 object-contain shrink-0">
 
                     <div class="min-w-0">
-                        <div class="flex items-center gap-2.5">
-                            <h1 id="headerExamTitle" class="text-sm sm:text-base font-bold text-slate-900 tracking-tight truncate">-</h1>
-                            <span id="headerQuestionBadge" class="shrink-0 inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-mono font-semibold bg-brand-50 text-brand-700 border border-brand-200/80">
-                                0 Questions
-                            </span>
-                        </div>
-                        <div class="hidden sm:flex items-center gap-2.5 mt-1">
-                            <div class="w-28 h-1.5 bg-slate-100 rounded-full overflow-hidden border border-slate-200/60">
-                                <div id="headerProgressBar" class="h-full bg-brand-600 rounded-full transition-all duration-300" style="width: 0%"></div>
-                            </div>
-                            <span id="headerProgressText" class="text-[11px] font-mono text-slate-500">0/0 Graded</span>
-                            <span class="text-slate-300">•</span>
-                            <span id="headerFormulaHint" class="text-[11px] font-mono text-slate-500">Scale: (Correct ÷ 44) × 100</span>
-                        </div>
+                        <h1 class="text-sm sm:text-base font-bold text-slate-900 tracking-tight leading-tight truncate">
+                            Preliminary <span class="text-brand-600">Assessment</span>
+                        </h1>
+                        <p class="text-[10px] sm:text-[11px] font-semibold tracking-wider text-slate-400 uppercase truncate">
+                            Score &amp; Ranking Portal
+                        </p>
                     </div>
                 </div>
 
@@ -152,8 +130,67 @@
         </div>
 
         <!-- Dynamic Routed Page Container -->
-        <main id="viewContainer" class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
+        <main id="viewContainer" class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 pt-6 pb-24 lg:pb-6">
         </main>
+    </div>
+
+    <!-- Mobile App Bottom Navigation Button Bar (< lg, QRIS-style Center Exam Button) -->
+    <nav id="mobileWorkspaceBottomBar" aria-label="Mobile Bottom Navigation"
+        class="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200/90 shadow-[0_-6px_24px_rgba(15,23,42,0.08)] px-1.5 pt-1 pb-[max(0.5rem,env(safe-area-inset-bottom))] overflow-visible">
+        <div class="grid grid-cols-5 items-end gap-0.5 max-w-lg mx-auto">
+            <button type="button" onclick="switchTab('grading')" id="mobile-nav-btn-grading"
+                class="mobile-nav-item relative flex flex-col items-center justify-center py-1.5 px-1 rounded-xl text-[10px] font-semibold transition cursor-pointer bg-brand-50 text-brand-700">
+                <i data-lucide="edit-3" class="w-4 h-4 mb-0.5 text-brand-600"></i>
+                <span class="truncate max-w-full">Score</span>
+            </button>
+
+            <button type="button" onclick="switchTab('ranking')" id="mobile-nav-btn-ranking"
+                class="mobile-nav-item relative flex flex-col items-center justify-center py-1.5 px-1 rounded-xl text-[10px] font-medium text-slate-500 hover:text-slate-900 hover:bg-slate-100/80 transition cursor-pointer">
+                <i data-lucide="trophy" class="w-4 h-4 mb-0.5 text-slate-400"></i>
+                <span class="truncate max-w-full">Ranking</span>
+            </button>
+
+            <button type="button" onclick="openMobileWorkspaceSheet('exams')" id="mobile-nav-btn-exams"
+                class="relative flex flex-col items-center justify-end pb-1 px-1 text-[10px] font-bold text-brand-700 cursor-pointer group">
+                <span class="-mt-6 mb-1 w-12 h-12 rounded-2xl bg-gradient-to-br from-brand-600 to-indigo-600 text-white flex items-center justify-center shadow-lg shadow-brand-600/35 ring-4 ring-white group-active:scale-95 transition">
+                    <i data-lucide="layers" class="w-5 h-5"></i>
+                </span>
+                <span class="truncate max-w-full leading-none">Exam</span>
+            </button>
+
+            <button type="button" onclick="switchTab('participants')" id="mobile-nav-btn-participants"
+                class="mobile-nav-item relative flex flex-col items-center justify-center py-1.5 px-1 rounded-xl text-[10px] font-medium text-slate-500 hover:text-slate-900 hover:bg-slate-100/80 transition cursor-pointer">
+                <div class="relative">
+                    <i data-lucide="database" class="w-4 h-4 mb-0.5 text-slate-400"></i>
+                    <span id="mobile-badge-participants" class="absolute -top-1.5 -right-3 px-1 min-w-[16px] h-4 rounded-full text-[9px] font-mono font-bold bg-slate-200 text-slate-700 flex items-center justify-center leading-none">0</span>
+                </div>
+                <span class="truncate max-w-full">Participants</span>
+            </button>
+
+            <button type="button" onclick="openMobileWorkspaceSheet('account')" id="mobile-nav-btn-account"
+                class="relative flex flex-col items-center justify-center py-1.5 px-1 rounded-xl text-[10px] font-medium text-slate-500 hover:text-slate-900 hover:bg-slate-100/80 transition cursor-pointer">
+                <i data-lucide="shield-check" class="w-4 h-4 mb-0.5 text-slate-400"></i>
+                <span class="truncate max-w-full">Admin</span>
+            </button>
+        </div>
+    </nav>
+
+    <!-- Mobile Bottom Sheet for Sidebar Features (Active Exam & Admin Account, < lg) -->
+    <div id="mobileWorkspaceSheet" onclick="if (event.target === this) closeMobileWorkspaceSheet()"
+        class="lg:hidden fixed inset-0 z-50 hidden items-end bg-slate-900/45 backdrop-blur-[2px]">
+        <div class="bg-white rounded-t-3xl w-full p-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] shadow-modal border-t border-slate-200 max-h-[82vh] flex flex-col">
+            <div class="w-10 h-1 rounded-full bg-slate-300 mx-auto mb-3 shrink-0"></div>
+            <div class="flex items-center justify-between gap-2 pb-3 border-b border-slate-100 shrink-0">
+                <div class="flex items-center gap-2">
+                    <img src="/logo.png" alt="Logo TNI AU" class="w-8 h-8 object-contain shrink-0">
+                    <h3 id="mobileWorkspaceSheetTitle" class="text-sm font-bold text-slate-900">Active Exam</h3>
+                </div>
+                <button type="button" onclick="closeMobileWorkspaceSheet()" aria-label="Close" class="p-1.5 rounded-full text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer">
+                    <i data-lucide="x" class="w-4 h-4"></i>
+                </button>
+            </div>
+            <div id="mobileWorkspaceSheetBody" class="pt-3 overflow-y-auto space-y-3 flex-1"></div>
+        </div>
     </div>
 
     <!-- =================================================================== -->
@@ -195,8 +232,8 @@
                             <span class="text-xs font-semibold">Direct Score (0–100)</span>
                         </label>
                         <label class="flex items-center justify-start sm:justify-center gap-2 px-3 py-2.5 rounded-lg border border-slate-200 bg-slate-50/50 hover:border-brand-400 cursor-pointer transition has-[:checked]:border-brand-600 has-[:checked]:bg-brand-50 has-[:checked]:text-brand-700 has-[:checked]:ring-2 has-[:checked]:ring-brand-600/15">
-                            <input type="radio" name="examScoringMode" value="entryTest" onchange="updateExamModalModeUI(this.value)" class="accent-brand-600 shrink-0">
-                            <span class="text-xs font-semibold">Entry Test</span>
+                            <input type="radio" name="examScoringMode" value="category" onchange="updateExamModalModeUI(this.value)" class="accent-brand-600 shrink-0">
+                            <span class="text-xs font-semibold">Multi-Category</span>
                         </label>
                     </div>
                 </div>
@@ -204,31 +241,82 @@
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div id="examQuestionCountGroup">
                         <label class="block text-xs font-semibold text-slate-700 mb-1.5">Total Questions <span class="text-rose-500">*</span></label>
-                        <input type="number" id="examQuestionCountInput" required min="1" max="500" value="44"
+                        <input type="number" id="examQuestionCountInput" required min="1" max="500" value="44" oninput="updateExamMinCorrectPreview()"
                             class="w-full px-3 py-2 rounded-lg border border-slate-200 bg-slate-50/50 focus:bg-white focus:border-brand-600 focus:ring-2 focus:ring-brand-600/15 outline-none text-sm font-mono font-semibold transition">
                     </div>
-                    <div id="examPassingScoreGroup">
-                        <label class="block text-xs font-semibold text-slate-700 mb-1.5">Passing Score <span class="text-rose-500">*</span></label>
-                        <input type="number" id="examPassingScoreInput" required min="0" max="100" step="any" value="75"
+                    <div id="examMinCorrectGroup">
+                        <label class="block text-xs font-semibold text-slate-700 mb-1.5">Minimum Correct <span class="text-rose-500">*</span></label>
+                        <input type="number" id="examMinCorrectInput" required min="0" max="500" step="1" value="33" oninput="updateExamMinCorrectPreview()"
                             class="w-full px-3 py-2 rounded-lg border border-slate-200 bg-slate-50/50 focus:bg-white focus:border-brand-600 focus:ring-2 focus:ring-brand-600/15 outline-none text-sm font-mono font-semibold transition">
+                        <p id="examMinCorrectScoreHint" class="text-[11px] font-medium text-slate-500 mt-1">Passing Score: 75</p>
+                    </div>
+                    <div id="examPassingScoreGroup" class="hidden">
+                        <label class="block text-xs font-semibold text-slate-700 mb-1.5">Passing Score <span class="text-rose-500">*</span></label>
+                        <input type="number" id="examPassingScoreInput" required min="0" max="100" step="any" value="75" oninput="updateEntryTestCategoryTotals()"
+                            class="w-full px-3 py-2 rounded-lg border border-slate-200 bg-slate-50/50 focus:bg-white focus:border-brand-600 focus:ring-2 focus:ring-brand-600/15 outline-none text-sm font-mono font-semibold transition">
+                        <p id="examPassingScoreHint" class="hidden text-[11px] font-medium text-slate-500 mt-1"></p>
                     </div>
                 </div>
 
                 <div id="entryTestConfigGroup" class="hidden space-y-3">
-                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <!-- Category Input Method + Entry Strict Toggle Switch -->
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5 space-y-1.5">
+                            <div class="text-[11px] font-semibold text-slate-700">Category Input Type</div>
+                            <div class="grid grid-cols-2 gap-1.5">
+                                <label class="flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:border-brand-400 cursor-pointer transition text-[11px] font-semibold has-[:checked]:border-brand-600 has-[:checked]:bg-brand-50 has-[:checked]:text-brand-700">
+                                    <input type="radio" name="categoryInputMode" value="questions" checked onchange="handleCategoryInputModeChange(this.value)" class="accent-brand-600 shrink-0">
+                                    <span>Question-Based</span>
+                                </label>
+                                <label class="flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:border-brand-400 cursor-pointer transition text-[11px] font-semibold has-[:checked]:border-brand-600 has-[:checked]:bg-brand-50 has-[:checked]:text-brand-700">
+                                    <input type="radio" name="categoryInputMode" value="direct" onchange="handleCategoryInputModeChange(this.value)" class="accent-brand-600 shrink-0">
+                                    <span>Direct (0–100)</span>
+                                </label>
+                            </div>
+                        </div>
+
+                        <label class="rounded-xl border border-slate-200 bg-slate-50/70 hover:border-brand-300 p-2.5 flex items-center justify-between gap-3 cursor-pointer transition">
+                            <div class="min-w-0">
+                                <div class="flex items-center gap-1.5">
+                                    <span class="text-[11px] font-semibold text-slate-800">Entry Pass Rule</span>
+                                    <span id="categoryStrictBadge" class="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase bg-slate-200 text-slate-600">OFF</span>
+                                </div>
+                                <p id="entryTestConfigHint" class="text-[10px] leading-snug text-slate-500 mt-0.5">
+                                    Overall pass/fail uses total score only.
+                                </p>
+                            </div>
+                            <div class="relative inline-flex items-center shrink-0">
+                                <input type="checkbox" role="switch" id="categoryStrictPassToggle" onchange="handleCategoryStrictPassToggleChange()" class="sr-only peer">
+                                <div class="w-10 h-5 bg-slate-300 rounded-full peer peer-checked:bg-brand-600 transition-colors after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:w-4 after:h-4 after:bg-white after:rounded-full after:shadow-xs after:transition-transform peer-checked:after:translate-x-5"></div>
+                            </div>
+                        </label>
+                    </div>
+
+                    <div class="flex flex-wrap items-center justify-between gap-2 px-0.5">
                         <div>
                             <p id="entryTestQuestionTotal" class="text-[11px] text-slate-500">0 total questions</p>
-                            <p id="entryTestMinimumCorrectTotal" class="text-[11px] font-semibold text-slate-700 mt-1">0 minimum correct in total</p>
+                            <p id="entryTestMinimumCorrectTotal" class="text-[11px] font-semibold text-slate-700 mt-0.5">0 minimum correct in total</p>
                         </div>
-                        <div class="text-[11px] leading-relaxed text-slate-500 sm:pt-1">
-                            The overall minimum is calculated from the sum of category minimums. A participant must pass every category.
+                        <div class="flex items-center gap-1.5">
+                            <button type="button" onclick="addEntryTestCategoryRow()"
+                                class="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-brand-200 bg-brand-50 hover:bg-brand-100 text-brand-700 text-xs font-semibold transition cursor-pointer">
+                                <i data-lucide="plus" class="w-3.5 h-3.5"></i> Add Category
+                            </button>
                         </div>
                     </div>
-                    <div id="entryTestCategoriesContainer" class="space-y-2"></div>
-                    <button type="button" onclick="addEntryTestCategoryRow()"
-                        class="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-brand-200 bg-brand-50 hover:bg-brand-100 text-brand-700 text-xs font-semibold transition cursor-pointer">
-                        <i data-lucide="plus" class="w-3.5 h-3.5"></i> Add Category
-                    </button>
+
+                    <div id="entryTestCategoriesContainer" class="space-y-2 max-h-48 overflow-y-auto pr-1"></div>
+                </div>
+
+                <!-- Target Batch & Unit Scope -->
+                <div class="pt-3 border-t border-slate-100 space-y-2.5">
+                    <div class="flex items-center justify-between gap-2">
+                        <label class="block text-xs font-semibold text-slate-700">Target Batch &amp; Unit <span class="text-rose-500">*</span></label>
+                        <button type="button" id="examSelectAllScopeBtn" onclick="toggleSelectAllExamScopes()" class="text-[11px] font-semibold text-brand-600 hover:text-brand-700 cursor-pointer">Select All</button>
+                    </div>
+                    <div id="examTargetScopeCustomGroup" class="rounded-xl border border-slate-200 bg-slate-50/60 p-3 space-y-2.5">
+                        <div id="examTargetBatchGroupsContainer" class="space-y-2 max-h-48 overflow-y-auto pr-1"></div>
+                    </div>
                 </div>
 
                 <div class="flex flex-col-reverse sm:flex-row sm:items-center justify-end gap-2 pt-3 border-t border-slate-100">
@@ -265,8 +353,8 @@
                             class="w-full px-3 py-2 rounded-lg border border-slate-200 bg-slate-50/50 focus:bg-white focus:border-brand-600 focus:ring-2 focus:ring-brand-600/15 outline-none text-sm transition">
                     </div>
                     <div>
-                        <label class="block text-xs font-semibold text-slate-700 mb-1">Personnel ID <span class="text-rose-500">*</span></label>
-                        <input type="text" id="pNrpInput" required placeholder="e.g., 531850"
+                        <label class="block text-xs font-semibold text-slate-700 mb-1">Personnel ID <span class="text-slate-400 font-normal">(optional)</span></label>
+                        <input type="text" id="pNrpInput" placeholder="Optional (e.g., 531850)"
                             class="w-full px-3 py-2 rounded-lg border border-slate-200 bg-slate-50/50 focus:bg-white focus:border-brand-600 focus:ring-2 focus:ring-brand-600/15 outline-none text-sm font-mono transition">
                     </div>
                 </div>
@@ -275,16 +363,25 @@
                     <input type="text" id="pNameInput" required placeholder="e.g., John Anderson"
                         class="w-full px-3 py-2 rounded-lg border border-slate-200 bg-slate-50/50 focus:bg-white focus:border-brand-600 focus:ring-2 focus:ring-brand-600/15 outline-none text-sm transition">
                 </div>
-                <div>
-                    <label class="block text-xs font-semibold text-slate-700 mb-1">Position</label>
-                    <input type="text" id="pPositionInput" placeholder="e.g., Radar Unit Commander"
-                        class="w-full px-3 py-2 rounded-lg border border-slate-200 bg-slate-50/50 focus:bg-white focus:border-brand-600 focus:ring-2 focus:ring-brand-600/15 outline-none text-sm transition">
+                <div class="grid grid-cols-2 gap-3">
+                    <div>
+                        <div class="flex items-center justify-between mb-1">
+                            <label class="block text-xs font-semibold text-slate-700">Batch</label>
+                            <button type="button" onclick="resetParticipantModalBatchToAuto()" class="text-[10px] font-semibold text-brand-600 hover:text-brand-700 cursor-pointer">Auto from Unit</button>
+                        </div>
+                        <input type="text" id="pBatchInput" list="knownBatchesDatalist" oninput="onParticipantModalBatchChange()" placeholder="e.g., Batch 1"
+                            class="w-full px-3 py-2 rounded-lg border border-slate-200 bg-slate-50/50 focus:bg-white focus:border-brand-600 focus:ring-2 focus:ring-brand-600/15 outline-none text-sm transition">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-semibold text-slate-700 mb-1">Unit</label>
+                        <input type="text" id="pUnitInput" list="participantModalUnitsDatalist" oninput="onParticipantModalUnitChange()" placeholder="e.g., Tegal, Ranai"
+                            class="w-full px-3 py-2 rounded-lg border border-slate-200 bg-slate-50/50 focus:bg-white focus:border-brand-600 focus:ring-2 focus:ring-brand-600/15 outline-none text-sm transition">
+                    </div>
                 </div>
-                <div>
-                    <label class="block text-xs font-semibold text-slate-700 mb-1">Unit</label>
-                    <input type="text" id="pUnitInput" placeholder="e.g., Radar Unit 201"
-                        class="w-full px-3 py-2 rounded-lg border border-slate-200 bg-slate-50/50 focus:bg-white focus:border-brand-600 focus:ring-2 focus:ring-brand-600/15 outline-none text-sm transition">
-                </div>
+                <p id="pBatchAutoHint" class="hidden text-[11px] text-slate-500 -mt-1.5"></p>
+                <datalist id="knownUnitsDatalist"></datalist>
+                <datalist id="knownBatchesDatalist"></datalist>
+                <datalist id="participantModalUnitsDatalist"></datalist>
                 <div class="flex justify-end gap-2 pt-4 border-t border-slate-100">
                     <button type="button" onclick="closeParticipantModal()" class="px-3.5 py-2 rounded-lg text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 transition cursor-pointer">Cancel</button>
                     <button type="submit" id="participantSubmitBtn" class="px-4 py-2 rounded-lg text-xs font-semibold text-white bg-brand-600 hover:bg-brand-700 transition shadow-2xs cursor-pointer">Save Participant</button>
@@ -295,13 +392,13 @@
 
     <!-- Import Participants Modal -->
     <div id="importParticipantsModal" class="fixed inset-0 bg-slate-900/50 backdrop-blur-[2px] z-50 hidden items-center justify-center p-4">
-        <div class="bg-white rounded-2xl shadow-modal max-w-md w-full p-6 border border-slate-200">
+        <div class="bg-white rounded-2xl shadow-modal max-w-md w-full p-6 border border-slate-200 max-h-[92vh] overflow-y-auto">
             <div class="flex items-center justify-between pb-3 border-b border-slate-100 mb-4">
                 <div class="flex items-center gap-2.5">
                     <div class="w-8 h-8 rounded-lg bg-brand-50 text-brand-600 border border-brand-100 flex items-center justify-center">
                         <i data-lucide="file-up" class="w-4 h-4"></i>
                     </div>
-                    <h3 class="text-sm font-bold text-slate-900">Import Excel</h3>
+                    <h3 class="text-sm font-bold text-slate-900">Import Registered Participants</h3>
                 </div>
                 <button type="button" onclick="closeImportParticipantsModal()" class="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg hover:bg-slate-100 transition cursor-pointer">
                     <i data-lucide="x" class="w-4 h-4"></i>
@@ -320,6 +417,22 @@
                             <input type="radio" name="importMode" value="append" class="accent-brand-600 shrink-0">
                             <span class="text-xs font-semibold">Merge (by ID)</span>
                         </label>
+                    </div>
+                </div>
+
+                <div class="p-3 rounded-xl bg-slate-50 border border-slate-200/80 space-y-2">
+                    <div class="flex items-center justify-between gap-2">
+                        <span class="text-[11px] font-bold uppercase tracking-wider text-slate-500">Format Columns</span>
+                        <button type="button" onclick="downloadParticipantTemplate()" class="inline-flex items-center gap-1 text-[11px] font-semibold text-brand-600 hover:text-brand-700 cursor-pointer">
+                            <i data-lucide="download" class="w-3 h-3"></i> Download Template
+                        </button>
+                    </div>
+                    <div class="flex flex-wrap gap-1.5 text-[11px] font-mono">
+                        <span class="px-2 py-0.5 rounded bg-white text-slate-700 border border-slate-200">Personnel ID <span class="text-slate-400">(optional)</span></span>
+                        <span class="px-2 py-0.5 rounded bg-white text-slate-700 border border-slate-200">Full Name</span>
+                        <span class="px-2 py-0.5 rounded bg-white text-slate-700 border border-slate-200">Military Rank</span>
+                        <span class="px-2 py-0.5 rounded bg-white text-slate-700 border border-slate-200">Batch</span>
+                        <span class="px-2 py-0.5 rounded bg-white text-slate-700 border border-slate-200">Unit</span>
                     </div>
                 </div>
 
@@ -350,7 +463,7 @@
                     </div>
                     <div>
                         <h3 class="text-sm font-bold text-slate-900">Import Exam Scores</h3>
-                        <p class="text-[11px] text-slate-500">Import scores only by matching Personnel ID (NRP)</p>
+                        <p class="text-[11px] text-slate-500">Import scores by matching Personnel ID or Full Name</p>
                     </div>
                 </div>
                 <button type="button" onclick="closeImportScoresModal()" class="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg hover:bg-slate-100 transition cursor-pointer">
@@ -397,9 +510,43 @@
                             <span class="text-xs font-semibold">Direct Score (0–100)</span>
                         </label>
                         <label class="flex items-center justify-center gap-2 px-3 py-2.5 rounded-lg border border-slate-200 bg-slate-50/50 hover:border-brand-400 cursor-pointer transition has-[:checked]:border-brand-600 has-[:checked]:bg-brand-50 has-[:checked]:text-brand-700 has-[:checked]:ring-2 has-[:checked]:ring-brand-600/15">
-                            <input type="radio" name="importScoreMode" value="entryTest" onchange="updateImportScoreModeUI(this.value)" class="accent-brand-600 shrink-0">
-                            <span class="text-xs font-semibold">Entry Test</span>
+                            <input type="radio" name="importScoreMode" value="category" onchange="updateImportScoreModeUI(this.value)" class="accent-brand-600 shrink-0">
+                            <span class="text-xs font-semibold">Multi-Category</span>
                         </label>
+                    </div>
+                </div>
+
+                <div id="importCategoryOptionsGroup" class="hidden grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-2 space-y-1">
+                        <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Category Input</div>
+                        <div class="grid grid-cols-2 gap-1.5">
+                            <label class="flex items-center justify-center gap-1.5 px-2 py-1 rounded border border-slate-200 bg-white cursor-pointer text-[11px] font-semibold has-[:checked]:border-brand-600 has-[:checked]:bg-brand-50 has-[:checked]:text-brand-700">
+                                <input type="radio" name="importCategoryInputMode" value="questions" checked onchange="updateImportScoreModeUI('category')" class="accent-brand-600 shrink-0">
+                                <span>Question-Based</span>
+                            </label>
+                            <label class="flex items-center justify-center gap-1.5 px-2 py-1 rounded border border-slate-200 bg-white cursor-pointer text-[11px] font-semibold has-[:checked]:border-brand-600 has-[:checked]:bg-brand-50 has-[:checked]:text-brand-700">
+                                <input type="radio" name="importCategoryInputMode" value="direct" onchange="updateImportScoreModeUI('category')" class="accent-brand-600 shrink-0">
+                                <span>Direct (0–100)</span>
+                            </label>
+                        </div>
+                    </div>
+                    <label class="rounded-lg border border-slate-200 bg-slate-50/70 p-2 flex items-center justify-between gap-2 cursor-pointer">
+                        <div>
+                            <div class="text-[11px] font-semibold text-slate-800">Entry Pass Rule</div>
+                            <div class="text-[10px] text-slate-500">Must pass every category</div>
+                        </div>
+                        <div class="relative inline-flex items-center shrink-0">
+                            <input type="checkbox" role="switch" id="importCategoryStrictToggle" onchange="updateImportScoreModeUI('category')" class="sr-only peer">
+                            <div class="w-9 h-5 bg-slate-300 rounded-full peer peer-checked:bg-brand-600 transition-colors after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:w-4 after:h-4 after:bg-white after:rounded-full after:shadow-xs after:transition-transform peer-checked:after:translate-x-4"></div>
+                        </div>
+                    </label>
+                    <div id="importCategoryPassingGroup" class="sm:col-span-2 rounded-lg border border-slate-200 bg-slate-50/70 p-2 flex items-center justify-between gap-3">
+                        <div>
+                            <div class="text-[11px] font-semibold text-slate-800">Overall Passing Score (0–100)</div>
+                            <div class="text-[10px] text-slate-500">Used when Entry Pass Rule is OFF</div>
+                        </div>
+                        <input type="number" id="importCategoryPassingInput" min="0" max="100" step="any" value="75"
+                            class="w-24 px-2.5 py-1 rounded-lg border border-slate-200 bg-white focus:border-brand-600 outline-none text-xs font-mono font-semibold text-right">
                     </div>
                 </div>
 
@@ -411,7 +558,7 @@
                         </button>
                     </div>
                     <div id="importScoresColumnsHint" class="flex flex-wrap gap-1.5 text-[11px] font-mono"></div>
-                    <p id="importScoresHelpText" class="text-[11px] text-slate-500 leading-relaxed">Matches registered participants by <code class="font-mono text-slate-700">nrp</code> without modifying the Participant Database.</p>
+                    <p id="importScoresHelpText" class="text-[11px] text-slate-500 leading-relaxed">Matches registered participants by <code class="font-mono text-slate-700">personnel_id</code> or <code class="font-mono text-slate-700">full_name</code> (at least one required; name must match exactly).</p>
                 </div>
 
                 <label id="scoreDropzone" for="scoreFileInput"
@@ -445,3 +592,6 @@
             </div>
         </div>
     </div>
+
+    <!-- Toast Notification Container -->
+    <div id="toastContainer" class="fixed bottom-20 lg:bottom-5 right-5 z-[100] flex flex-col gap-2 max-w-sm w-full pointer-events-none px-4 sm:px-0"></div>

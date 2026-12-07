@@ -11,7 +11,7 @@ const ROOT_DIR = __dirname;
 const PUBLIC_DIR = path.join(ROOT_DIR, 'public');
 const ENV_LOCAL_PATH = path.join(ROOT_DIR, '.env.local');
 const SERVER_PORT = parseInt(process.env.EVALRANK_PORT || '8765', 10) || 8765;
-const SERVER_VERSION = 7;
+const SERVER_VERSION = 8;
 
 const SPA_ROUTES = new Set([
     '/',
@@ -111,6 +111,33 @@ function createLocalServer(options = {}) {
                 res.statusCode = 200;
                 res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
                 res.end(fs.readFileSync(jsPath));
+                return;
+            }
+
+            if (method === 'GET' && pathname === '/leaderboard.js') {
+                const jsPath = path.join(PUBLIC_DIR, 'leaderboard.js');
+                setSecurityHeaders(res);
+                res.statusCode = 200;
+                res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+                res.end(fs.readFileSync(jsPath));
+                return;
+            }
+
+            if (method === 'GET' && pathname === '/logo.png') {
+                const pngPath = path.join(PUBLIC_DIR, 'logo.png');
+                setSecurityHeaders(res);
+                res.statusCode = 200;
+                res.setHeader('Content-Type', 'image/png');
+                res.end(fs.readFileSync(pngPath));
+                return;
+            }
+
+            if (method === 'GET' && (pathname === '/leaderboard' || pathname === '/leaderboard.html' || pathname === '/ranking')) {
+                const htmlPath = path.join(PUBLIC_DIR, 'leaderboard.html');
+                setSecurityHeaders(res);
+                res.statusCode = 200;
+                res.setHeader('Content-Type', 'text/html; charset=utf-8');
+                res.end(fs.readFileSync(htmlPath));
                 return;
             }
 

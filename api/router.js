@@ -312,6 +312,56 @@ function createHandler(store = blobStore, routerOptions = {}) {
             });
         }
 
+        if (pathname === '/api/public-leaderboard' && method === 'GET') {
+            if (!storeConfigured) {
+                return sendJson(res, 503, {
+                    error: 'Storage is not configured.',
+                    code: 'BLOB_NOT_CONFIGURED'
+                });
+            }
+            try {
+                const clientEtag = String(urlObj.searchParams.get('etag') || '').trim();
+                const clientPRev = String(urlObj.searchParams.get('pRev') || '').trim();
+                const [examsResult, participantsData] = await Promise.all([
+                    store.readExamsState({}),
+                    store.readParticipantsData(PARTICIPANTS_SEED_PATH)
+                ]);
+                const pRevStr = String(examsResult.state.participantsRevision ?? participantsData.participantsRevision ?? '');
+                if (clientEtag && clientEtag === examsResult.etag && (!clientPRev || clientPRev === pRevStr)) {
+                    return sendJson(res, 200, {
+                        changed: false,
+                        examsEtag: examsResult.etag,
+                        participantsRevision: examsResult.state.participantsRevision
+                    });
+                }
+                const publicExams = (examsResult.state.exams || []).map(ex => {
+                    const { folderName: _f, reportFileName: _r, ...rest } = ex;
+                    return rest;
+                });
+                const publicParticipants = (participantsData.participants || []).map(p => ({
+                    id: p.id,
+                    nrp: p.nrp,
+                    rank: p.rank,
+                    name: p.name,
+                    batch: p.batch || '',
+                    unit: p.unit || '',
+                    originalOrder: p.originalOrder
+                }));
+                return sendJson(res, 200, {
+                    changed: true,
+                    batches: examsResult.state.batches || [],
+                    exams: publicExams,
+                    grades: examsResult.state.grades || {},
+                    participants: publicParticipants,
+                    examsEtag: examsResult.etag,
+                    participantsRevision: examsResult.state.participantsRevision
+                });
+            } catch (err) {
+                console.error('Public leaderboard request error:', err);
+                return sendJson(res, err.statusCode || 500, { error: err.message || 'Failed to load public leaderboard.' });
+            }
+        }
+
         if (pathname === '/api/login' && method === 'POST') {
             if (!config.configured) {
                 return sendJson(res, 503, {
@@ -473,6 +523,7 @@ function createHandler(store = blobStore, routerOptions = {}) {
                 const pRevStr = String(result.state.participantsRevision);
                 return sendJson(res, 200, {
                     changed: true,
+                    batches: result.state.batches,
                     exams: result.state.exams,
                     grades: result.state.grades,
                     examsEtag: result.etag,
@@ -485,6 +536,7 @@ function createHandler(store = blobStore, routerOptions = {}) {
             if (pathname === '/api/exams' && method === 'GET') {
                 const result = await store.readExamsState();
                 return sendJson(res, 200, {
+                    batches: result.state.batches,
                     exams: result.state.exams,
                     grades: result.state.grades,
                     examsEtag: result.etag,
@@ -513,6 +565,7 @@ function createHandler(store = blobStore, routerOptions = {}) {
                     participants: out.participants,
                     etag: out.etag,
                     participantsRevision: out.examsState.participantsRevision,
+                    batches: out.examsState.batches,
                     exams: out.examsState.exams,
                     grades: out.examsState.grades,
                     examsEtag: out.examsEtag
@@ -529,6 +582,7 @@ function createHandler(store = blobStore, routerOptions = {}) {
                     participants: out.participants,
                     etag: out.etag,
                     participantsRevision: out.examsState.participantsRevision,
+                    batches: out.examsState.batches,
                     exams: out.examsState.exams,
                     grades: out.examsState.grades,
                     examsEtag: out.examsEtag
@@ -577,6 +631,16 @@ function createHandler(store = blobStore, routerOptions = {}) {
                     saved: true,
                     examId: out.examId,
                     grades: out.grades,
+                    examsEtag: out.examsEtag
+                });
+            }
+
+            if (pathname === '/api/batches' && (method === 'PUT' || method === 'POST')) {
+                const body = await readJsonBody(req, MAX_DATA_BODY_BYTES);
+                const out = await store.updateBatches(body);
+                return sendJson(res, 200, {
+                    saved: true,
+                    batches: out.batches,
                     examsEtag: out.examsEtag
                 });
             }

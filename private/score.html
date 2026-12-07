@@ -42,28 +42,32 @@
     <div class="bg-white p-3.5 rounded-xl border border-slate-200 shadow-enterprise flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div class="relative flex-1 max-w-md">
             <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2"></i>
-            <input type="text" id="gradingSearchInput" oninput="renderGradingTable()" placeholder="Search by Name, ID, Rank, Position, or Unit..."
+            <input type="text" id="gradingSearchInput" oninput="renderGradingTable()" placeholder="Search by Name, ID, Rank, Batch, or Unit..."
                 class="w-full pl-9 pr-3.5 py-2 rounded-lg border border-slate-200 bg-slate-50/60 focus:bg-white text-xs sm:text-sm focus:outline-none focus:border-brand-600 focus:ring-2 focus:ring-brand-600/15 transition">
         </div>
 
-        <div class="flex flex-wrap items-center gap-2">
-            <select id="gradingExamFilter" onchange="handleExamSwitch(this.value)" aria-label="Filter by exam"
-                class="px-3 py-2 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 bg-white hover:border-slate-300 focus:outline-none focus:border-brand-600 max-w-[240px] cursor-pointer">
-                <option value="">No Exams</option>
+        <div class="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2">
+            <select id="gradingBatchFilter" onchange="handleGradingBatchFilterChange()" aria-label="Filter by batch"
+                class="w-full sm:w-auto px-3 py-2 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 bg-white hover:border-slate-300 focus:outline-none focus:border-brand-600 sm:max-w-[180px] cursor-pointer truncate">
+                <option value="">No Batches</option>
             </select>
-            <select id="gradingSatradFilter" onchange="renderGradingTable()"
-                class="px-3 py-2 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 bg-white hover:border-slate-300 focus:outline-none focus:border-brand-600 max-w-[240px] cursor-pointer">
+            <select id="gradingSatradFilter" onchange="handleGradingUnitFilterChange()"
+                class="w-full sm:w-auto px-3 py-2 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 bg-white hover:border-slate-300 focus:outline-none focus:border-brand-600 sm:max-w-[240px] cursor-pointer truncate">
                 <option value="all">All Units</option>
             </select>
+            <select id="gradingExamFilter" onchange="handleExamSwitch(this.value)" aria-label="Filter by exam"
+                class="w-full sm:w-auto px-3 py-2 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 bg-white hover:border-slate-300 focus:outline-none focus:border-brand-600 sm:max-w-[240px] cursor-pointer truncate">
+                <option value="">No Exams</option>
+            </select>
             <select id="gradingStatusFilter" onchange="renderGradingTable()"
-                class="px-3 py-2 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 bg-white hover:border-slate-300 focus:outline-none focus:border-brand-600 cursor-pointer">
+                class="w-full sm:w-auto px-3 py-2 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 bg-white hover:border-slate-300 focus:outline-none focus:border-brand-600 cursor-pointer truncate">
                 <option value="all">All</option>
                 <option value="passed">Passed</option>
                 <option value="ungraded">Pending</option>
                 <option value="failed">Failed</option>
             </select>
             <button type="button" onclick="openImportScoresModal()"
-                class="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold transition cursor-pointer shadow-2xs shrink-0">
+                class="col-span-2 sm:col-span-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold transition cursor-pointer shadow-2xs shrink-0">
                 <i data-lucide="file-up" class="w-3.5 h-3.5 text-brand-600"></i> Import Scores
             </button>
         </div>

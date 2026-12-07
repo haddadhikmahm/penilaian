@@ -1,7 +1,7 @@
 @echo off
 setlocal enabledelayedexpansion
 
-powershell.exe -NoProfile -Command "try { $r = Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:8765/api/health' -TimeoutSec 1; $d = $r.Content | ConvertFrom-Json; if ($r.StatusCode -eq 200 -and $d.version -ge 7) { exit 0 } else { exit 1 } } catch { exit 1 }" >nul 2>nul
+powershell.exe -NoProfile -Command "try { $r = Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:8765/api/health' -TimeoutSec 1; $d = $r.Content | ConvertFrom-Json; if ($r.StatusCode -eq 200 -and $d.version -ge 8) { exit 0 } else { exit 1 } } catch { exit 1 }" >nul 2>nul
 if not errorlevel 1 goto open
 
 for /f "tokens=5" %%p in ('netstat -ano ^| findstr ":8765 " ^| findstr "LISTENING"') do (
@@ -35,7 +35,7 @@ start /min "EvalRank Local Server" powershell.exe -NoProfile -ExecutionPolicy By
 
 :wait_ready
 for /L %%i in (1,1,15) do (
-    powershell.exe -NoProfile -Command "try { $r = Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:8765/api/health' -TimeoutSec 1; $d = $r.Content | ConvertFrom-Json; if ($r.StatusCode -eq 200 -and $d.version -ge 7) { exit 0 } else { exit 1 } } catch { exit 1 }" >nul 2>nul
+    powershell.exe -NoProfile -Command "try { $r = Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:8765/api/health' -TimeoutSec 1; $d = $r.Content | ConvertFrom-Json; if ($r.StatusCode -eq 200 -and $d.version -ge 8) { exit 0 } else { exit 1 } } catch { exit 1 }" >nul 2>nul
     if not errorlevel 1 goto open
     timeout /t 1 /nobreak >nul
 )

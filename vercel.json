@@ -10,6 +10,8 @@
   },
   "rewrites": [
     { "source": "/api/:path*", "destination": "/api/router?route=:path*" },
+    { "source": "/leaderboard", "destination": "/leaderboard.html" },
+    { "source": "/ranking", "destination": "/leaderboard.html" },
     { "source": "/score", "destination": "/index.html" },
     { "source": "/analisis", "destination": "/index.html" },
     { "source": "/data_peserta", "destination": "/index.html" },
