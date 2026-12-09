@@ -6421,34 +6421,35 @@ function prepareReportSheetLayout(spec) {
         return Math.min(maxW, Math.max(minW, maxLen));
     });
 
-    const group = spec.columnGroup;
-    if (group) {
-        const rowNum = rows.length + 1;
-        const groupCells = Array.from({ length: group.endColumn + 1 }, (_, col) => {
-            if (col < group.startColumn) return null;
-            return {
-                value: col === group.startColumn ? group.title : '',
-                style: 'tableHeaderCenter',
-                type: 'string'
-            };
-        });
-        rows.push({ height: 22, cells: groupCells });
-        mergeRanges.push(`${encodeExcelCol(group.startColumn)}${rowNum}:${encodeExcelCol(group.endColumn)}${rowNum}`);
-    } else {
-        rows.push({ height: 10, cells: [] });
+    const columnGroups = spec.columnGroups || [];
+    const groupRowNum = rows.length + 1;
+    const headerRowNum = groupRowNum + 1;
+    const groupCells = [];
+    const groupedColumns = new Set();
+    for (const { title, startColumn, endColumn } of columnGroups) {
+        mergeRanges.push(`${encodeExcelCol(startColumn)}${groupRowNum}:${encodeExcelCol(endColumn)}${groupRowNum}`);
+        for (let col = startColumn; col <= endColumn; col++) {
+            groupedColumns.add(col);
+            groupCells[col] = { value: col === startColumn ? title : '', style: 'tableHeaderCenter', type: 'string' };
+        }
     }
-
-    // Table Header Row (avoid wrapText when column already clears AutoFilter icon to prevent Protected View repaint flicker)
-    const headerRowNum = rows.length + 1;
     const headerCells = spec.tableColumns.map((col, c) => {
         const baseStyle = col.headerStyle || 'tableHeaderCenter';
         const needsWrap = String(col.title || '').length > colWidths[c] - 5;
-        return {
+        const cell = {
             value: col.title,
             style: needsWrap && baseStyle === 'tableHeaderCenter' ? 'tableHeaderCenterWrap' : baseStyle,
             type: 'string'
         };
+        if (spec.mergeStandaloneHeaders && !groupedColumns.has(c)) {
+            const letter = encodeExcelCol(c);
+            groupCells[c] = cell;
+            mergeRanges.push(`${letter}${groupRowNum}:${letter}${headerRowNum}`);
+            return { value: '', style: cell.style };
+        }
+        return cell;
     });
+    rows.push({ height: groupCells.length ? 22 : 10, cells: groupCells });
     rows.push({ height: 34, cells: headerCells });
 
     // Data Rows
@@ -6550,7 +6551,7 @@ function buildStyledReportWorkbookBytes(specsInput) {
 
     sheetSpecs.forEach((entry, idx) => {
         const sheetNum = idx + 1;
-        const { layout, safeSheetName } = entry;
+        const { layout, safeSheetName, spec } = entry;
         const colSpan = layout.colWidths.length;
         const colsXml = layout.colWidths
             .map((w, cIdx) => `<col min="${cIdx + 1}" max="${cIdx + 1}" width="${w}" customWidth="1"/>`)
@@ -6564,7 +6565,7 @@ function buildStyledReportWorkbookBytes(specsInput) {
 
         const lastDataRowNum = layout.rows.length;
         const dimensionXml = `<dimension ref="A1:${layout.lastColLetter}${lastDataRowNum}"/>`;
-        const autoFilterXml = layout.hasDataRows
+        const autoFilterXml = layout.hasDataRows && !spec.mergeStandaloneHeaders
             ? `<autoFilter ref="A${layout.headerRowNum}:${layout.lastColLetter}${lastDataRowNum}"/>`
             : '';
         const mergesXml = layout.mergeRanges.length > 0
@@ -6914,11 +6915,11 @@ function buildSingleExamSheetSpec(exam, filters, sheetNameOverride = 'Leaderboar
         summaryEntries,
         tableColumns,
         ...(isEntryTest && modeColumns.length > 0 ? {
-            columnGroup: {
+            columnGroups: [{
                 title: mode === 'englishTest' ? 'TOEIC Like Test' : (mode === 'entryTest' ? 'Entry Test' : 'Multi-Category'),
                 startColumn: leadingCount,
                 endColumn: leadingCount + modeColumns.length
-            }
+            }]
         } : {}),
         dataRows,
         sheetRef: {
@@ -7021,13 +7022,36 @@ async function exportOverallResultsToExcel() {
     summaryEntries.push(['Highest Average', Number(highestScore), 'summaryValueMetric']);
     summaryEntries.push(['Export Timestamp', new Date().toLocaleString('en-US')]);
 
-    const leadingCount = makeReportLeadingColumns().length;
     const examsCount = appState.exams.length;
-    const firstExamCol = encodeExcelCol(leadingCount);
-    const lastExamCol = encodeExcelCol(leadingCount + examsCount - 1);
-    const avgScoreCol = encodeExcelCol(leadingCount + examsCount + 1);
-    const passingCol = encodeExcelCol(leadingCount + examsCount + 2);
-    const statusCol = encodeExcelCol(leadingCount + examsCount + 3);
+    const tableColumns = makeReportLeadingColumns();
+    const leadingCount = tableColumns.length;
+    const columnGroups = [];
+    const examColumns = appState.exams.map(exam => {
+        const mode = getExamScoringMode(exam);
+        const categories = isCategoryScoringMode(mode) ? (exam.categories || []) : [];
+        const startColumn = tableColumns.length;
+        for (const category of categories) {
+            tableColumns.push({
+                title: formatCategoryName(category.name), headerStyle: 'tableHeaderCenter', minWch: 14, maxWch: 26
+            });
+        }
+        const totalColumn = tableColumns.length;
+        tableColumns.push({
+            title: categories.length ? (mode === 'englishTest' ? 'Total L & R' : 'Total') : exam.title,
+            headerStyle: 'tableHeaderCenter', minWch: 14, maxWch: 34
+        });
+        if (categories.length) {
+            columnGroups.push({
+                title: mode === 'englishTest' ? 'TOEIC Like Test' : exam.title,
+                startColumn,
+                endColumn: totalColumn
+            });
+        }
+        return { exam, categories, totalCol: encodeExcelCol(totalColumn) };
+    });
+    const avgScoreCol = encodeExcelCol(tableColumns.length);
+    const passingCol = encodeExcelCol(tableColumns.length + 2);
+    const statusCol = encodeExcelCol(tableColumns.length + 3);
     const { firstDataRow, lastDataRow } = computeSheetCoordinates(summaryEntries.length, rankedList.length);
 
     summaryEntries[totalParticipantsIdx][4] = `COUNTA(D${firstDataRow}:D${lastDataRow})`;
@@ -7037,57 +7061,53 @@ async function exportOverallResultsToExcel() {
     summaryEntries[totalParticipantsIdx + 4][4] = `IF(COUNT(${avgScoreCol}${firstDataRow}:${avgScoreCol}${lastDataRow})>0,ROUND(AVERAGE(${avgScoreCol}${firstDataRow}:${avgScoreCol}${lastDataRow}),2),0)`;
     summaryEntries[totalParticipantsIdx + 5][4] = `IF(COUNT(${avgScoreCol}${firstDataRow}:${avgScoreCol}${lastDataRow})>0,ROUND(MAX(${avgScoreCol}${firstDataRow}:${avgScoreCol}${lastDataRow}),2),0)`;
 
-    const tableColumns = [
-        ...makeReportLeadingColumns(),
-        ...appState.exams.map(e => {
-            const p = getExamPassingScore(e);
-            return {
-                title: `${e.title} (${p !== null ? `Passing: ${p}` : 'No Passing Score'})`,
-                headerStyle: 'tableHeaderCenter',
-                minWch: 22,
-                maxWch: 34
-            };
-        }),
+    tableColumns.push(
+        { title: 'Average', headerStyle: 'tableHeaderCenter', minWch: 14, maxWch: 20 },
         { title: 'Exams Graded', headerStyle: 'tableHeaderCenter', minWch: 18, maxWch: 19 },
-        { title: 'Average Score', headerStyle: 'tableHeaderCenter', minWch: 27, maxWch: 28 },
         { title: 'Passing Score', headerStyle: 'tableHeaderCenter', minWch: 19, maxWch: 20 },
         { title: 'Status', headerStyle: 'tableHeaderCenter', minWch: 15, maxWch: 16 }
-    ];
+    );
 
     const dataRows = rankedList.map((item, rowIdx) => {
         const r = firstDataRow + rowIdx;
         const isAlt = rowIdx % 2 === 1;
-        const examRange = `${firstExamCol}${r}:${lastExamCol}${r}`;
+        const examTotals = examColumns.map(({ totalCol }) => `${totalCol}${r}`).join(',');
         const applicableCount = Math.max(0, item.applicableExamCount ?? examsCount);
         const rankFormula = null;
-        const examsGradedFormula = `COUNT(${examRange})&" / ${applicableCount}"`;
+        const examsGradedFormula = `COUNT(${examTotals})&" / ${applicableCount}"`;
         const avgFormula = applicableCount > 0
-            ? `IF(COUNT(${examRange})>0,ROUND(SUM(${examRange})/${applicableCount},2),"-")`
+            ? `IF(COUNT(${examTotals})>0,ROUND(SUM(${examTotals})/${applicableCount},2),"-")`
             : '"-"';
         const statusFormula = item.passingScore !== null && item.passingScore !== undefined
             ? `IF(ISNUMBER(${avgScoreCol}${r}),IF(${avgScoreCol}${r}>=${passingCol}${r},"Passed","Failed"),"Pending")`
             : `IF(ISNUMBER(${avgScoreCol}${r}),"Graded","Pending")`;
 
-        const examScoreCells = appState.exams.map((e, exIdx) => {
-            const res = item.perExamScores[e.id];
-            const exRef = examTabRefs.find(ref => ref.exam.id === e.id);
-            const examScoreFormula = canLinkTabsById && exRef
-                ? `IFERROR(INDEX(${exRef.quoteName}!$${exRef.scoreCol}$${exRef.firstDataRow}:$${exRef.scoreCol}$${exRef.lastDataRow},MATCH(B${r},${exRef.quoteName}!$B$${exRef.firstDataRow}:$B$${exRef.lastDataRow},0)),"-")`
+        const examScoreCells = examColumns.flatMap(({ exam, categories }) => {
+            const res = item.perExamScores[exam.id];
+            const exRef = examTabRefs.find(ref => ref.exam.id === exam.id);
+            const linkToColumn = col => canLinkTabsById && exRef
+                ? `IFERROR(INDEX(${exRef.quoteName}!$${col}$${exRef.firstDataRow}:$${col}$${exRef.lastDataRow},MATCH(B${r},${exRef.quoteName}!$B$${exRef.firstDataRow}:$B$${exRef.lastDataRow},0)),"-")`
                 : null;
-            return buildScoreCellSpec(
-                Boolean(res && res.isGraded),
+            const categoryCells = categories.map((category, categoryIndex) => {
+                const value = res?.categoryCorrectCounts?.[category.id];
+                return buildScoreCellSpec(Number.isFinite(value), value, null, isAlt, true,
+                    linkToColumn(encodeExcelCol(leadingCount + categoryIndex)));
+            });
+            const totalCell = buildScoreCellSpec(
+                Boolean(res?.isGraded),
                 res ? res.finalScore : '-',
                 res ? res.isPassed : null,
                 isAlt,
                 true,
-                examScoreFormula
+                linkToColumn(exRef?.scoreCol)
             );
+            return [...categoryCells, totalCell];
         });
         return [
             ...buildParticipantLeadingCells(item, rowIdx, rankFormula),
             ...examScoreCells,
-            { value: item.detailText, style: isAlt ? 'dataTextCenterAlt' : 'dataTextCenter', type: 'string', formula: examsGradedFormula },
             buildScoreCellSpec(item.isGraded, item.finalScore, item.isPassed, isAlt, false, avgFormula),
+            { value: item.detailText, style: isAlt ? 'dataTextCenterAlt' : 'dataTextCenter', type: 'string', formula: examsGradedFormula },
             item.passingScore !== null && item.passingScore !== undefined
                 ? { value: item.passingScore, style: 'passingRef', type: 'number', ...(avgPassingFormula ? { formula: avgPassingFormula } : {}) }
                 : { value: '-', style: isAlt ? 'dataMutedAlt' : 'dataMuted', type: 'string' },
@@ -7100,6 +7120,8 @@ async function exportOverallResultsToExcel() {
         bannerTitle: 'PRELIMINARY ASSESSMENT — OVERALL ASSESSMENT REPORT',
         summaryEntries,
         tableColumns,
+        columnGroups,
+        mergeStandaloneHeaders: true,
         dataRows
     };
 
