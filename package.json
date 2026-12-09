@@ -2,12 +2,11 @@
   "name": "evalrank-portal",
   "version": "1.0.0",
   "private": true,
-  "description": "Preliminary Assessment — Protected Admin Portal with Excel & Vercel Blob Sync",
+  "description": "Preliminary Assessment — Protected Admin Portal with Excel & Upstash Redis Sync",
   "engines": {
     "node": ">=20.0.0"
   },
   "dependencies": {
-    "@vercel/blob": "^2.9.0",
     "@xmldom/xmldom": "^0.9.12",
     "fflate": "^0.8.2"
   }
