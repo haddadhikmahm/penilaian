@@ -2935,7 +2935,7 @@ function getFilteredGradingParticipants(exam) {
     const unitFilter = document.getElementById('gradingSatradFilter')?.value || 'all';
     const statusFilter = document.getElementById('gradingStatusFilter')?.value || 'all';
 
-    return sortByRank(getParticipantsForExam(exam)).filter(p => {
+    return [...getParticipantsForExam(exam)].sort(compareParticipantsForRanking).filter(p => {
         const pBatch = getParticipantBatch(p);
         const matchText =
             (p.name || '').toLowerCase().includes(searchQuery) ||
