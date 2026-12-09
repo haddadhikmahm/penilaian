@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Satrad TNI AU Leaderboard — Preliminary Assessment</title>
+    <title>Indonesian Air Force Radar Unit Leaderboard — Preliminary Assessment</title>
     <link rel="icon" type="image/png" href="/logo.png">
     <script src="https://cdn.tailwindcss.com"></script>
     <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -210,7 +210,7 @@
 </head>
 <body class="text-slate-100 font-sans antialiased min-h-screen flex flex-col selection:bg-radar-500 selection:text-white relative overflow-x-hidden">
 
-    <!-- SATUAN RADAR TNI AU — Animated Airspace Scope Backdrop -->
+    <!-- INDONESIAN AIR FORCE RADAR UNIT — Animated Airspace Scope Backdrop -->
     <div class="fixed inset-0 pointer-events-none overflow-hidden z-0" aria-hidden="true">
         <div class="absolute inset-0 radar-grid-bg"></div>
 
@@ -248,10 +248,10 @@
         <div class="max-w-7xl mx-auto px-3.5 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
             <div class="flex items-center gap-2.5 sm:gap-3.5 min-w-0">
                 <!-- Satuan Radar TNI AU Logo (Transparent PNG) -->
-                <img src="/logo.png" alt="Logo TNI AU" class="w-10 h-10 sm:w-11 sm:h-11 object-contain shrink-0 drop-shadow-[0_2px_10px_rgba(251,191,36,0.3)]">
+                <img src="/logo.png" alt="Indonesian Air Force logo" class="w-10 h-10 sm:w-11 sm:h-11 object-contain shrink-0 drop-shadow-[0_2px_10px_rgba(251,191,36,0.3)]">
 
                 <div class="min-w-0">
-                    <h1 class="font-display text-base sm:text-xl font-bold tracking-wide text-white uppercase truncate">Satrad Leaderboard</h1>
+                    <h1 class="font-display text-base sm:text-xl font-bold tracking-wide text-white uppercase truncate">Radar Unit Leaderboard</h1>
                 </div>
             </div>
         </div>
@@ -274,7 +274,7 @@
                 </select>
                 <select id="rankingUnitFilter" onchange="handlePublicUnitChange()" aria-label="Filter by Unit"
                     class="px-3 py-2 rounded-xl border border-radar-400/20 text-xs font-semibold text-slate-100 bg-airspace-950/90 hover:border-radar-400/45 focus:outline-none focus:border-radar-400 cursor-pointer truncate">
-                    <option value="all">All Units / Satrad</option>
+                    <option value="all">All Units</option>
                 </select>
                 <select id="rankingExamFilter" onchange="handlePublicExamSelectChange(this.value)" aria-label="Filter by Exam"
                     class="px-3 py-2 rounded-xl border border-radar-400/20 text-xs font-semibold text-slate-100 bg-airspace-950/90 hover:border-radar-400/45 focus:outline-none focus:border-radar-400 cursor-pointer truncate">
@@ -288,7 +288,7 @@
             <div class="flex items-center justify-between px-1">
                 <div class="flex items-center gap-2">
                     <span class="inline-block w-2 h-2 rounded-full bg-amber-400 shadow-[0_0_8px_#fbbf24]"></span>
-                    <span class="font-display text-xs sm:text-sm font-bold uppercase tracking-[0.14em] text-radar-300">Top Ranked Personnel — Satrad TNI AU</span>
+                    <span class="font-display text-xs sm:text-sm font-bold uppercase tracking-[0.14em] text-radar-300">Top Ranked Personnel — Indonesian Air Force Radar Unit</span>
                 </div>
                 <span class="text-[10px] font-mono text-slate-400 hidden sm:inline">Tap any personnel card to view evaluation details</span>
             </div>
@@ -353,9 +353,9 @@
         </div>
     </main>
 
-    <!-- Footer Satrad TNI AU Signature (extra bottom padding on mobile for bottom dock) -->
+    <!-- Footer Indonesian Air Force Radar Unit Signature (extra bottom padding on mobile for bottom dock) -->
     <footer class="relative z-10 max-w-7xl w-full mx-auto px-4 pb-24 md:pb-5 pt-1 text-center text-[10px] sm:text-[11px] font-mono text-slate-500">
-        SATUAN RADAR TNI AU • PRELIMINARY ASSESSMENT TELEMETRY BOARD
+        INDONESIAN AIR FORCE RADAR UNIT • PRELIMINARY ASSESSMENT TELEMETRY BOARD
     </footer>
 
     <!-- Mobile Tactical Filter Bottom Button Bar (< md) -->

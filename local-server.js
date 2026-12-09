@@ -105,17 +105,8 @@ function createLocalServer(options = {}) {
                 return;
             }
 
-            if (method === 'GET' && pathname === '/auth-client.js') {
-                const jsPath = path.join(PUBLIC_DIR, 'auth-client.js');
-                setSecurityHeaders(res);
-                res.statusCode = 200;
-                res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-                res.end(fs.readFileSync(jsPath));
-                return;
-            }
-
-            if (method === 'GET' && pathname === '/leaderboard.js') {
-                const jsPath = path.join(PUBLIC_DIR, 'leaderboard.js');
+            if (method === 'GET' && ['/auth-client.js', '/leaderboard.js'].includes(pathname)) {
+                const jsPath = path.join(PUBLIC_DIR, pathname.slice(1));
                 setSecurityHeaders(res);
                 res.statusCode = 200;
                 res.setHeader('Content-Type', 'application/javascript; charset=utf-8');

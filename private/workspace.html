@@ -4,7 +4,7 @@
             <!-- Brand Header -->
             <div class="h-16 px-4 border-b border-slate-200/80 flex items-center justify-between shrink-0">
                 <div class="flex items-center gap-2.5">
-                    <img src="/logo.png" alt="Logo TNI AU" class="w-9 h-9 object-contain shrink-0">
+                    <img src="/logo.png" alt="Indonesian Air Force logo" class="w-9 h-9 object-contain shrink-0">
                     <div>
                         <div class="text-sm font-bold tracking-tight text-slate-900 leading-none">Preliminary <span class="text-brand-600">Assessment</span></div>
                         <div class="text-[10px] font-semibold tracking-wider text-slate-400 uppercase mt-1">Score & Ranking Portal</div>
@@ -96,7 +96,7 @@
             <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
                 <!-- Left: Mobile Brand Icon + Project Title -->
                 <div class="flex items-center gap-3 min-w-0">
-                    <img src="/logo.png" alt="Logo TNI AU" class="lg:hidden w-9 h-9 object-contain shrink-0">
+                    <img src="/logo.png" alt="Indonesian Air Force logo" class="lg:hidden w-9 h-9 object-contain shrink-0">
 
                     <div class="min-w-0">
                         <h1 class="text-sm sm:text-base font-bold text-slate-900 tracking-tight leading-tight truncate">
@@ -124,7 +124,7 @@
                 <i data-lucide="alert-triangle" class="w-4 h-4 text-amber-600 shrink-0 mt-0.5"></i>
                 <div class="leading-relaxed">
                     <span class="font-bold">Cloud Excel Sync Inactive:</span>
-                    Data is currently saved locally in this browser only. To sync the Excel file (<code class="font-mono bg-amber-100 px-1 rounded">data_peserta.xlsx</code>) and scores in real time across devices on Vercel, enable <strong>Vercel Blob Store</strong> and configure the <code class="font-mono bg-amber-100 px-1 rounded">BLOB_READ_WRITE_TOKEN</code> environment variable.
+                    Data is currently saved locally in this browser only. To sync the participant workbook and scores in real time across devices on Vercel, enable <strong>Vercel Blob Store</strong> and configure the <code class="font-mono bg-amber-100 px-1 rounded">BLOB_READ_WRITE_TOKEN</code> environment variable.
                 </div>
             </div>
         </div>
@@ -182,7 +182,7 @@
             <div class="w-10 h-1 rounded-full bg-slate-300 mx-auto mb-3 shrink-0"></div>
             <div class="flex items-center justify-between gap-2 pb-3 border-b border-slate-100 shrink-0">
                 <div class="flex items-center gap-2">
-                    <img src="/logo.png" alt="Logo TNI AU" class="w-8 h-8 object-contain shrink-0">
+                    <img src="/logo.png" alt="Indonesian Air Force logo" class="w-8 h-8 object-contain shrink-0">
                     <h3 id="mobileWorkspaceSheetTitle" class="text-sm font-bold text-slate-900">Active Exam</h3>
                 </div>
                 <button type="button" onclick="closeMobileWorkspaceSheet()" aria-label="Close" class="p-1.5 rounded-full text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer">
@@ -229,7 +229,7 @@
                         </label>
                         <label class="flex items-center justify-start sm:justify-center gap-2 px-3 py-2.5 rounded-lg border border-slate-200 bg-slate-50/50 hover:border-brand-400 cursor-pointer transition has-[:checked]:border-brand-600 has-[:checked]:bg-brand-50 has-[:checked]:text-brand-700 has-[:checked]:ring-2 has-[:checked]:ring-brand-600/15">
                             <input type="radio" name="examScoringMode" value="direct" onchange="updateExamModalModeUI(this.value)" class="accent-brand-600 shrink-0">
-                            <span class="text-xs font-semibold">Direct Score (0–100)</span>
+                            <span class="text-xs font-semibold">Direct Score</span>
                         </label>
                         <label class="flex items-center justify-start sm:justify-center gap-2 px-3 py-2.5 rounded-lg border border-slate-200 bg-slate-50/50 hover:border-brand-400 cursor-pointer transition has-[:checked]:border-brand-600 has-[:checked]:bg-brand-50 has-[:checked]:text-brand-700 has-[:checked]:ring-2 has-[:checked]:ring-brand-600/15">
                             <input type="radio" name="examScoringMode" value="category" onchange="updateExamModalModeUI(this.value)" class="accent-brand-600 shrink-0">
@@ -245,14 +245,14 @@
                             class="w-full px-3 py-2 rounded-lg border border-slate-200 bg-slate-50/50 focus:bg-white focus:border-brand-600 focus:ring-2 focus:ring-brand-600/15 outline-none text-sm font-mono font-semibold transition">
                     </div>
                     <div id="examMinCorrectGroup">
-                        <label class="block text-xs font-semibold text-slate-700 mb-1.5">Minimum Correct <span class="text-rose-500">*</span></label>
-                        <input type="number" id="examMinCorrectInput" required min="0" max="500" step="1" value="33" oninput="updateExamMinCorrectPreview()"
+                        <label class="block text-xs font-semibold text-slate-700 mb-1.5">Minimum Correct <span class="text-slate-400 font-normal">(optional)</span></label>
+                        <input type="number" id="examMinCorrectInput" min="0" max="500" step="1" value="" placeholder="Optional" oninput="updateExamMinCorrectPreview()"
                             class="w-full px-3 py-2 rounded-lg border border-slate-200 bg-slate-50/50 focus:bg-white focus:border-brand-600 focus:ring-2 focus:ring-brand-600/15 outline-none text-sm font-mono font-semibold transition">
-                        <p id="examMinCorrectScoreHint" class="text-[11px] font-medium text-slate-500 mt-1">Passing Score: 75</p>
+                        <p id="examMinCorrectScoreHint" class="text-[11px] font-medium text-slate-500 mt-1">Optional (leave blank for no passing score)</p>
                     </div>
                     <div id="examPassingScoreGroup" class="hidden">
-                        <label class="block text-xs font-semibold text-slate-700 mb-1.5">Passing Score <span class="text-rose-500">*</span></label>
-                        <input type="number" id="examPassingScoreInput" required min="0" max="100" step="any" value="75" oninput="updateEntryTestCategoryTotals()"
+                        <label class="block text-xs font-semibold text-slate-700 mb-1.5">Passing Score <span class="text-slate-400 font-normal">(optional)</span></label>
+                        <input type="number" id="examPassingScoreInput" min="0" max="100" step="any" value="" placeholder="Optional" oninput="updateEntryTestCategoryTotals()"
                             class="w-full px-3 py-2 rounded-lg border border-slate-200 bg-slate-50/50 focus:bg-white focus:border-brand-600 focus:ring-2 focus:ring-brand-600/15 outline-none text-sm font-mono font-semibold transition">
                         <p id="examPassingScoreHint" class="hidden text-[11px] font-medium text-slate-500 mt-1"></p>
                     </div>
@@ -270,25 +270,20 @@
                                 </label>
                                 <label class="flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:border-brand-400 cursor-pointer transition text-[11px] font-semibold has-[:checked]:border-brand-600 has-[:checked]:bg-brand-50 has-[:checked]:text-brand-700">
                                     <input type="radio" name="categoryInputMode" value="direct" onchange="handleCategoryInputModeChange(this.value)" class="accent-brand-600 shrink-0">
-                                    <span>Direct (0–100)</span>
+                                    <span>Direct Score</span>
                                 </label>
                             </div>
                         </div>
 
-                        <label class="rounded-xl border border-slate-200 bg-slate-50/70 hover:border-brand-300 p-2.5 flex items-center justify-between gap-3 cursor-pointer transition">
-                            <div class="min-w-0">
-                                <div class="flex items-center gap-1.5">
-                                    <span class="text-[11px] font-semibold text-slate-800">Entry Pass Rule</span>
-                                    <span id="categoryStrictBadge" class="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase bg-slate-200 text-slate-600">OFF</span>
-                                </div>
-                                <p id="entryTestConfigHint" class="text-[10px] leading-snug text-slate-500 mt-0.5">
-                                    Overall pass/fail uses total score only.
-                                </p>
-                            </div>
-                            <div class="relative inline-flex items-center shrink-0">
-                                <input type="checkbox" role="switch" id="categoryStrictPassToggle" onchange="handleCategoryStrictPassToggleChange()" class="sr-only peer">
-                                <div class="w-10 h-5 bg-slate-300 rounded-full peer peer-checked:bg-brand-600 transition-colors after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:w-4 after:h-4 after:bg-white after:rounded-full after:shadow-xs after:transition-transform peer-checked:after:translate-x-5"></div>
-                            </div>
+                        <label class="rounded-lg border border-slate-200 bg-slate-50/70 p-2.5 block">
+                            <span class="block text-[11px] font-semibold text-slate-700 mb-1">Multi-Category Type</span>
+                            <select id="examCategoryPreset" onchange="handleCategoryPresetChange()" class="w-full rounded-md border border-slate-200 bg-white px-2 py-1.5 text-xs">
+                                <option value="entryTest">Entry</option>
+                                <option value="englishTest">English</option>
+                                <option value="category" hidden>Existing configuration</option>
+                                <option value="finalTest" hidden>Existing final test</option>
+                            </select>
+                            <span id="examCategoryPresetHint" class="block mt-1 text-[10px] text-slate-500"></span>
                         </label>
                     </div>
 
@@ -298,14 +293,14 @@
                             <p id="entryTestMinimumCorrectTotal" class="text-[11px] font-semibold text-slate-700 mt-0.5">0 minimum correct in total</p>
                         </div>
                         <div class="flex items-center gap-1.5">
-                            <button type="button" onclick="addEntryTestCategoryRow()"
+                            <button type="button" id="addEntryTestCategoryButton" onclick="addEntryTestCategoryRow()"
                                 class="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-brand-200 bg-brand-50 hover:bg-brand-100 text-brand-700 text-xs font-semibold transition cursor-pointer">
                                 <i data-lucide="plus" class="w-3.5 h-3.5"></i> Add Category
                             </button>
                         </div>
                     </div>
 
-                    <div id="entryTestCategoriesContainer" class="space-y-2 max-h-48 overflow-y-auto pr-1"></div>
+                    <div id="entryTestCategoriesContainer" class="space-y-2"></div>
                 </div>
 
                 <!-- Target Batch & Unit Scope -->
@@ -509,7 +504,7 @@
                         </label>
                         <label class="flex items-center justify-center gap-2 px-3 py-2.5 rounded-lg border border-slate-200 bg-slate-50/50 hover:border-brand-400 cursor-pointer transition has-[:checked]:border-brand-600 has-[:checked]:bg-brand-50 has-[:checked]:text-brand-700 has-[:checked]:ring-2 has-[:checked]:ring-brand-600/15">
                             <input type="radio" name="importScoreMode" value="direct" onchange="updateImportScoreModeUI(this.value)" class="accent-brand-600 shrink-0">
-                            <span class="text-xs font-semibold">Direct Score (0–100)</span>
+                            <span class="text-xs font-semibold">Direct Score</span>
                         </label>
                         <label class="flex items-center justify-center gap-2 px-3 py-2.5 rounded-lg border border-slate-200 bg-slate-50/50 hover:border-brand-400 cursor-pointer transition has-[:checked]:border-brand-600 has-[:checked]:bg-brand-50 has-[:checked]:text-brand-700 has-[:checked]:ring-2 has-[:checked]:ring-brand-600/15">
                             <input type="radio" name="importScoreMode" value="category" onchange="updateImportScoreModeUI(this.value)" class="accent-brand-600 shrink-0">
@@ -528,26 +523,25 @@
                             </label>
                             <label class="flex items-center justify-center gap-1.5 px-2 py-1 rounded border border-slate-200 bg-white cursor-pointer text-[11px] font-semibold has-[:checked]:border-brand-600 has-[:checked]:bg-brand-50 has-[:checked]:text-brand-700">
                                 <input type="radio" name="importCategoryInputMode" value="direct" onchange="updateImportScoreModeUI('category')" class="accent-brand-600 shrink-0">
-                                <span>Direct (0–100)</span>
+                                <span>Direct Score</span>
                             </label>
                         </div>
                     </div>
-                    <label class="rounded-lg border border-slate-200 bg-slate-50/70 p-2 flex items-center justify-between gap-2 cursor-pointer">
-                        <div>
-                            <div class="text-[11px] font-semibold text-slate-800">Entry Pass Rule</div>
-                            <div class="text-[10px] text-slate-500">Must pass every category</div>
-                        </div>
-                        <div class="relative inline-flex items-center shrink-0">
-                            <input type="checkbox" role="switch" id="importCategoryStrictToggle" onchange="updateImportScoreModeUI('category')" class="sr-only peer">
-                            <div class="w-9 h-5 bg-slate-300 rounded-full peer peer-checked:bg-brand-600 transition-colors after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:w-4 after:h-4 after:bg-white after:rounded-full after:shadow-xs after:transition-transform peer-checked:after:translate-x-4"></div>
-                        </div>
+                    <label class="rounded-lg border border-slate-200 bg-slate-50/70 p-2.5 block">
+                        <span class="block text-[11px] font-semibold text-slate-700 mb-1">Multi-Category Type</span>
+                        <select id="importCategoryPreset" onchange="updateImportScoreModeUI('category')" class="w-full rounded-md border border-slate-200 bg-white px-2 py-1.5 text-xs">
+                            <option value="entryTest">Entry</option>
+                            <option value="englishTest">English</option>
+                            <option value="category" hidden>Existing configuration</option>
+                            <option value="finalTest" hidden>Existing final test</option>
+                        </select>
                     </label>
                     <div id="importCategoryPassingGroup" class="sm:col-span-2 rounded-lg border border-slate-200 bg-slate-50/70 p-2 flex items-center justify-between gap-3">
                         <div>
-                            <div class="text-[11px] font-semibold text-slate-800">Overall Passing Score (0–100)</div>
-                            <div class="text-[10px] text-slate-500">Used when Entry Pass Rule is OFF</div>
+                            <div class="text-[11px] font-semibold text-slate-800">Overall Passing Score (0–100) <span class="text-slate-400 font-normal">(optional)</span></div>
+                            <div class="text-[10px] text-slate-500">Optional overall threshold</div>
                         </div>
-                        <input type="number" id="importCategoryPassingInput" min="0" max="100" step="any" value="75"
+                        <input type="number" id="importCategoryPassingInput" min="0" max="100" step="any" value="" placeholder="Optional"
                             class="w-24 px-2.5 py-1 rounded-lg border border-slate-200 bg-white focus:border-brand-600 outline-none text-xs font-mono font-semibold text-right">
                     </div>
                 </div>

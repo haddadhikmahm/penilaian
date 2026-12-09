@@ -1,6 +1,46 @@
 'use strict';
 
+const TOEIC_CEFR_BANDS = [
+    { level: 'C2 Proficient', min: 905, max: 990 },
+    { level: 'C1 Advanced', min: 785, max: 900 },
+    { level: 'B2 Upper-Intermediate', min: 605, max: 780 },
+    { level: 'B1 Intermediate', min: 405, max: 600 },
+    { level: 'A2 Elementary', min: 255, max: 400 },
+    { level: 'A1 Beginner', min: 10, max: 250 }
+];
+
+function getToeicCefrLevel(totalScore) {
+    const band = TOEIC_CEFR_BANDS.find(({ min, max }) => totalScore >= min && totalScore <= max);
+    return band?.level || 'Outside CEFR ranges';
+}
+
+function formatCategoryName(name) {
+    const normalized = name.trim().toLowerCase().replace(/\s*&\s*/g, ' ').replace(/\s+/g, ' ');
+    if (normalized === 'elektronika rf' || normalized === 'electronics rf') return 'Electronics & RF';
+    if (normalized === 'linux diagnostik' || normalized === 'linux diagnostics') return 'Linux & Diagnostics';
+    return name;
+}
+
+function getCategoryScoreNote(exam, scores, finalScore) {
+    const categories = exam.categories || [];
+    if (exam.scoringMode === 'englishTest' && exam.categoryInputMode === 'direct') {
+        const sections = ['Listening', 'Reading'].map(name => categories.find(category => category.name.toLowerCase() === name.toLowerCase()));
+        if (sections.some(section => !section || !Number.isFinite(scores[section.id]))) return '';
+        return getToeicCefrLevel(finalScore);
+    }
+    if (exam.scoringMode === 'entryTest') {
+        const scored = categories.filter(category => Number.isFinite(scores[category.id]));
+        if (!scored.length) return '';
+        const highest = Math.max(...scored.map(category => scores[category.id]));
+        const names = scored.filter(category => scores[category.id] === highest).map(category => formatCategoryName(category.name));
+        return `Dominant category: ${names.join(', ')} (${highest})`;
+    }
+    return '';
+}
+
 (function () {
+    if (!document.getElementById('publicTableTitle')) return;
+
     const RANKING_PER_PAGE = 25;
     const POLL_INTERVAL_MS = 5000;
 
@@ -108,10 +148,30 @@
         return 99;
     }
 
+    function compareNrpAscending(nrpA, nrpB) {
+        const a = String(nrpA || '').trim();
+        const b = String(nrpB || '').trim();
+        if (a && !b) return -1;
+        if (!a && b) return 1;
+        if (!a && !b) return 0;
+        const aDigits = /^\d+$/.test(a);
+        const bDigits = /^\d+$/.test(b);
+        if (aDigits && bDigits) {
+            const aNorm = a.replace(/^0+/, '') || '0';
+            const bNorm = b.replace(/^0+/, '') || '0';
+            if (aNorm.length !== bNorm.length) return aNorm.length - bNorm.length;
+            if (aNorm !== bNorm) return aNorm < bNorm ? -1 : 1;
+            if (a.length !== b.length) return a.length - b.length;
+        }
+        return a.localeCompare(b, 'en', { numeric: true, sensitivity: 'base' });
+    }
+
     function compareParticipantsByRank(a, b) {
         const weightA = getRankWeight(a.rank);
         const weightB = getRankWeight(b.rank);
         if (weightA !== weightB) return weightA - weightB;
+        const nrpCmp = compareNrpAscending(a.nrp, b.nrp);
+        if (nrpCmp !== 0) return nrpCmp;
         const orderA = typeof a.originalOrder === 'number' ? a.originalOrder : 0;
         const orderB = typeof b.originalOrder === 'number' ? b.originalOrder : 0;
         if (orderA !== orderB) return orderA - orderB;
@@ -155,6 +215,13 @@
         return 'questions';
     }
 
+    function formatExamPresetSuffix(exam) {
+        const mode = getExamScoringMode(exam);
+        if (mode === 'englishTest') return ' (English)';
+        if (!isCategoryScoringMode(mode)) return '';
+        return isStrictCategoryPass(exam) ? ' (Entry)' : ' (Category)';
+    }
+
     function isCategoryScoringMode(mode) {
         return mode === 'category' || mode === 'entryTest' || mode === 'englishTest' || mode === 'finalTest';
     }
@@ -164,6 +231,8 @@
     }
 
     function isStrictCategoryPass(exam) {
+        if (exam?.scoringMode === 'entryTest') return true;
+        if (exam?.scoringMode === 'englishTest') return false;
         const mode = getExamScoringMode(exam);
         if (!isCategoryScoringMode(mode)) return false;
         if (exam?.requireAllCategoriesPass !== undefined && exam?.requireAllCategoriesPass !== null) {
@@ -207,7 +276,13 @@
         return Math.min(totalQ, Math.max(0, Math.round((passing / 100) * totalQ)));
     }
 
+    function getAverageCategoryPassingScore(categories) {
+        const scores = categories.map(category => parseFloat(category.passingScore)).filter(Number.isFinite);
+        return scores.length ? formatCleanNumber(scores.reduce((sum, score) => sum + score, 0) / scores.length) : null;
+    }
+
     function getExamPassingScore(exam) {
+        if (exam?.scoringMode === 'englishTest') return null;
         const mode = getExamScoringMode(exam);
         if (isCategoryScoringMode(mode)) {
             if (!isStrictCategoryPass(exam)) {
@@ -226,12 +301,7 @@
             }
             if (getCategoryInputMode(exam) === 'direct') {
                 const cats = exam?.categories || [];
-                if (cats.length === 0) return 75;
-                const avgPass = cats.reduce((sum, c) => {
-                    const p = parseFloat(c.passingScore);
-                    return sum + (!isNaN(p) ? Math.min(100, Math.max(0, p)) : 75);
-                }, 0) / cats.length;
-                return formatCleanNumber(avgPass);
+                return getAverageCategoryPassingScore(cats);
             }
             const totalQ = getExamTotalQuestionCount(exam);
             const minC = getExamMinimumTotalCorrect(exam);
@@ -268,7 +338,7 @@
             if (!record || record.directScore === null || record.directScore === undefined || record.directScore === '') {
                 return { isGraded: false, passingScore, isPassed: null, status: 'Pending', finalScore: 0, detailText: '-' };
             }
-            const cleanScore = formatCleanNumber(Math.min(100, Math.max(0, parseFloat(record.directScore) || 0)));
+            const cleanScore = formatCleanNumber(Math.max(0, parseFloat(record.directScore) || 0));
             const isPassed = hasPassing ? cleanScore >= passingScore : null;
             return {
                 isGraded: true,
@@ -276,7 +346,7 @@
                 isPassed,
                 status: isPassed === null ? 'Graded' : (isPassed ? 'Passed' : 'Failed'),
                 finalScore: cleanScore,
-                detailText: '0–100 Scale'
+                detailText: 'Direct Score'
             };
         }
 
@@ -297,7 +367,7 @@
                 const isEntered = catInputMode === 'direct'
                     ? (rawVal !== null && rawVal !== undefined && rawVal !== '' && !isNaN(numVal))
                     : (rawVal !== null && rawVal !== undefined && rawVal !== '' && Number.isInteger(numVal));
-                const maxBound = catInputMode === 'direct' ? 100 : Math.max(1, parseInt(cat.totalQuestions, 10) || 1);
+                const maxBound = catInputMode === 'direct' ? Infinity : Math.max(1, parseInt(cat.totalQuestions, 10) || 1);
                 const val = isEntered
                     ? formatCleanNumber(Math.min(maxBound, Math.max(0, numVal)))
                     : null;
@@ -313,23 +383,23 @@
 
             if (catInputMode === 'direct') {
                 const finalScore = hasAnyScore && categories.length > 0
-                    ? formatCleanNumber(totalVal / categories.length)
+                    ? formatCleanNumber(mode === 'englishTest' ? totalVal : totalVal / categories.length)
                     : 0;
                 const failedCategories = strictRule
                     ? categories
                         .filter(c => {
-                            const req = !isNaN(parseFloat(c.passingScore)) ? parseFloat(c.passingScore) : 75;
+                            const req = parseFloat(c.passingScore);
                             return categoryCorrectCounts[c.id] !== null && categoryCorrectCounts[c.id] < req;
                         })
                         .map(c => ({
                             name: c.name,
                             correct: categoryCorrectCounts[c.id],
-                            minCorrect: !isNaN(parseFloat(c.passingScore)) ? parseFloat(c.passingScore) : 75
+                            minCorrect: parseFloat(c.passingScore)
                         }))
                     : [];
                 const isPassed = isGraded
                     ? (strictRule
-                        ? ((!hasPassing || finalScore >= passingScore) && failedCategories.length === 0)
+                        ? (hasPassing ? finalScore >= passingScore && failedCategories.length === 0 : null)
                         : (hasPassing ? finalScore >= passingScore : null))
                     : null;
                 return {
@@ -337,6 +407,7 @@
                     mode,
                     categoryInputMode: 'direct',
                     hasAnyScore,
+                    scoreNote: isGraded ? getCategoryScoreNote(exam, categoryCorrectCounts, finalScore) : '',
                     failedCategories,
                     passingScore,
                     categoryCorrectCounts,
@@ -369,6 +440,7 @@
                 mode,
                 categoryInputMode: 'questions',
                 hasAnyScore,
+                scoreNote: isGraded ? getCategoryScoreNote(exam, categoryCorrectCounts, finalScore) : '',
                 failedCategories,
                 passingScore,
                 categoryCorrectCounts,
@@ -409,12 +481,12 @@
         });
         let currentRank = 0;
         let lastScore = null;
-        list.forEach((item, index) => {
+        list.forEach(item => {
             if (!item.isGraded) {
                 item.rankNumber = null;
             } else {
                 if (lastScore === null || item.finalScore < lastScore) {
-                    currentRank = index + 1;
+                    currentRank += 1;
                     lastScore = item.finalScore;
                 }
                 item.rankNumber = currentRank;
@@ -553,7 +625,7 @@
             const k = b.toLowerCase();
             if (!seenBatches.has(k)) { seenBatches.add(k); batches.push(b); }
         });
-        batches.sort((a, b) => a.localeCompare(b, 'id', { numeric: true, sensitivity: 'base' }));
+        batches.sort((a, b) => a.localeCompare(b, 'en', { numeric: true, sensitivity: 'base' }));
 
         const prevBatch = batchEl?.value || 'all';
         if (batchEl) {
@@ -577,11 +649,11 @@
             const k = u.toLowerCase();
             if (!unitSeen.has(k)) { unitSeen.add(k); units.push(u); }
         });
-        units.sort((a, b) => a.localeCompare(b, 'id', { sensitivity: 'base' }));
+        units.sort((a, b) => a.localeCompare(b, 'en', { sensitivity: 'base' }));
 
         const prevUnit = unitEl?.value || 'all';
         if (unitEl) {
-            unitEl.innerHTML = '<option value="all">All Units / Satrad</option>' +
+            unitEl.innerHTML = '<option value="all">All Units</option>' +
                 units.map(u => `<option value="${escapeHtml(u)}">${escapeHtml(u)}</option>`).join('');
             if (selectedBatch === 'all') {
                 unitEl.value = 'all';
@@ -597,10 +669,7 @@
         if (examEl) {
             examEl.innerHTML = '<option value="all">Overall</option>' +
                 eligibleExams.map(e => {
-                    const m = getExamScoringMode(e);
-                    const suffix = isCategoryScoringMode(m)
-                        ? (isStrictCategoryPass(e) ? ' (Entry)' : ' (Category)')
-                        : '';
+                    const suffix = formatExamPresetSuffix(e);
                     return `<option value="${escapeHtml(e.id)}">${escapeHtml(e.title)}${suffix}</option>`;
                 }).join('');
             if (state.selectedExamId !== 'all' && !eligibleExams.some(e => e.id === state.selectedExamId)) {
@@ -668,7 +737,7 @@
         const titles = {
             exam: 'Select Exam',
             batch: 'Select Batch',
-            unit: 'Select Unit / Satrad',
+            unit: 'Select Unit',
             search: 'Search Personnel'
         };
         if (titleEl) {
@@ -706,9 +775,9 @@
                     const m = getExamScoringMode(e);
                     const isCat = isCategoryScoringMode(m);
                     const isStrict = isStrictCategoryPass(e);
-                    const suffix = isCat ? (isStrict ? ' (Entry)' : ' (Category)') : '';
+                    const suffix = formatExamPresetSuffix(e);
                     const sub = isCat
-                        ? `${isStrict ? 'Entry Rule' : 'Overall Rule'} • ${getCategoryInputMode(e) === 'direct' ? 'Direct 0–100' : `${getExamTotalQuestionCount(e)} Questions`}`
+                        ? `${m === 'englishTest' ? 'TOEIC L&R' : (isStrict ? 'Entry Rule' : 'Overall Rule')} • ${getCategoryInputMode(e) === 'direct' ? 'Direct Score' : `${getExamTotalQuestionCount(e)} Questions`}`
                         : (m === 'direct' ? 'Direct Score' : `${e.questionCount || 0} Questions`);
                     return optionBtn('exam', e.id, `${e.title}${suffix}`, sub, state.selectedExamId === e.id);
                 })
@@ -726,12 +795,12 @@
             if (selectedBatch === 'all') {
                 body.innerHTML = `
                     <div class="p-4 rounded-xl bg-amber-400/10 border border-amber-400/30 text-xs text-amber-200 leading-relaxed text-center">
-                        Please select a <strong>Batch</strong> first using the <strong>Batch</strong> button below to filter by Unit / Satrad.
+                        Please select a <strong>Batch</strong> first using the <strong>Batch</strong> button below to filter by unit.
                     </div>
                 `;
             } else {
                 body.innerHTML = [
-                    optionBtn('unit', 'all', 'All Units / Satrad', `All units in ${formatBatchLabel(selectedBatch)}`, selectedUnit === 'all'),
+                    optionBtn('unit', 'all', 'All Units', `All units in ${formatBatchLabel(selectedBatch)}`, selectedUnit === 'all'),
                     ...units.map(u => optionBtn('unit', u, u, formatBatchLabel(selectedBatch), selectedUnit === u))
                 ].join('');
             }
@@ -775,10 +844,11 @@
         podiumSection.classList.remove('hidden');
 
         // Olympic layout order: 2nd (left), 1st (center tall), 3rd (right)
+        // Pick 1 representative per rank tier (highest military rank, then smallest NRP on ties)
         const slots = [
-            { item: gradedList[1] || null, place: 2 },
-            { item: gradedList[0] || null, place: 1 },
-            { item: gradedList[2] || null, place: 3 }
+            { item: gradedList.find(item => item.rankNumber === 2) || null, place: 2 },
+            { item: gradedList.find(item => item.rankNumber === 1) || null, place: 1 },
+            { item: gradedList.find(item => item.rankNumber === 3) || null, place: 3 }
         ];
 
         const themes = {
@@ -847,7 +917,7 @@
                 : (item.isPassed === true ? 'text-phosphor-400' : (item.isPassed === false ? 'text-rose-400' : 'text-radar-300'));
             const delayMs = Math.min(idx * 24, 300);
             const failedCatHtml = isEntryTestMode && Array.isArray(item.failedCategories) && item.failedCategories.length > 0
-                ? `<div class="text-[10px] font-mono text-rose-300/90 mt-1 leading-snug">${item.failedCategories.map(c => `${escapeHtml(c.name)} (${c.correct}/${c.minCorrect})`).join(', ')}</div>`
+                ? `<div class="text-[10px] font-mono text-rose-300/90 mt-1 leading-snug">${item.failedCategories.map(c => `${escapeHtml(formatCategoryName(c.name))} (${c.correct}/${c.minCorrect})`).join(', ')}</div>`
                 : '';
 
             return `<button type="button" onclick="window.__openParticipantDetail('${escapeHtml(item.id)}')"
@@ -865,7 +935,7 @@
                             <span class="text-[10px] font-mono text-slate-500">${escapeHtml(item.detailText)}</span>
                             ${renderPassBadgeHtml(item.status)}
                         </div>
-                        ${failedCatHtml}
+                        ${item.scoreNote ? `<div class="mt-1 text-[10px] text-slate-300">${escapeHtml(item.scoreNote)}</div>` : ''}${failedCatHtml}
                     </div>
                 </div>
                 <div class="shrink-0">
@@ -949,16 +1019,16 @@
                     const val = counts[cat.id];
                     const hasVal = val !== null && val !== undefined;
                     const threshold = isCatDirect
-                        ? (!isNaN(parseFloat(cat.passingScore)) ? parseFloat(cat.passingScore) : 75)
+                        ? parseFloat(cat.passingScore)
                         : cat.minCorrect;
                     const catPassed = hasVal && val >= threshold;
-                    const catStatus = !hasVal ? 'Pending' : (catPassed ? 'Passed' : 'Failed');
-                    const cls = !hasVal ? 'text-slate-400' : (catPassed ? 'text-phosphor-400' : 'text-rose-400');
-                    const minHint = isCatDirect ? `Passing: ${threshold}` : `Min: ${cat.minCorrect}/${cat.totalQuestions}`;
+                    const catStatus = !hasVal ? 'Pending' : (!Number.isFinite(threshold) ? 'Graded' : (catPassed ? 'Passed' : 'Failed'));
+                    const cls = !hasVal || !Number.isFinite(threshold) ? 'text-slate-400' : (catPassed ? 'text-phosphor-400' : 'text-rose-400');
+                    const minHint = isCatDirect ? (Number.isFinite(threshold) ? `Passing: ${threshold}` : '') : `Min: ${cat.minCorrect}/${cat.totalQuestions}`;
                     const valLabel = hasVal ? (isCatDirect ? String(val) : `${val}/${cat.totalQuestions}`) : '—';
                     return `<div class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-airspace-950/70 border border-radar-400/15 text-xs">
                         <div class="min-w-0">
-                            <div class="font-semibold text-slate-200 truncate">${escapeHtml(cat.name)}</div>
+                            <div class="font-semibold text-slate-200 truncate">${escapeHtml(formatCategoryName(cat.name))}</div>
                             <div class="text-[10px] font-mono text-slate-400">${minHint}</div>
                         </div>
                         <div class="flex items-center gap-2 shrink-0">
@@ -972,7 +1042,7 @@
 
         body.innerHTML = `
             <div class="text-[10px] font-mono font-bold uppercase tracking-[0.18em] text-radar-300/85 mb-1">
-                SATRAD TNI AU • PERSONNEL TELEMETRY
+                INDONESIAN AIR FORCE RADAR UNIT • PERSONNEL TELEMETRY
             </div>
             <div class="font-display text-sm font-bold uppercase tracking-widest text-amber-300 mb-3">
                 ${item.rankNumber ? `Rank ${item.rankNumber}` : 'Not Graded'}
@@ -1016,7 +1086,9 @@
         const selectedExam = isOverallMode ? null : (state.exams.find(e => e.id === state.selectedExamId) || null);
         const isDirectMode = Boolean(!isOverallMode && selectedExam && getExamScoringMode(selectedExam) === 'direct');
         const isCategoryMode = Boolean(!isOverallMode && selectedExam && isCategoryScoringMode(getExamScoringMode(selectedExam)));
-        const colSpan = isDirectMode ? 9 : 10;
+        const isEnglish = getExamScoringMode(selectedExam) === 'englishTest';
+        const englishCategories = isEnglish ? (selectedExam.categories || []) : [];
+        const colSpan = isEnglish ? 8 + englishCategories.length : (isDirectMode ? 9 : 10);
 
         const tableTitle = document.getElementById('publicTableTitle');
         if (tableTitle) tableTitle.textContent = isOverallMode ? 'Overall Leaderboard' : `Leaderboard — ${selectedExam?.title || ''}`;
@@ -1030,10 +1102,11 @@
                 <th class="py-3 px-4 min-w-[100px]">Military Rank</th>
                 <th class="py-3 px-4 min-w-[180px]">Full Name</th>
                 <th class="py-3 px-4 min-w-[100px]">Batch</th>
-                <th class="py-3 px-4 min-w-[130px]">Unit / Satrad</th>
-                <th class="py-3 px-2 text-left min-w-[110px] whitespace-nowrap">Passing Score</th>
-                ${isDirectMode ? '' : `<th class="py-3 px-4 text-center">${middleCol}</th>`}
-                <th class="py-3 px-4 text-right">${isOverallMode ? 'Average' : 'Final Score'}</th>
+                <th class="py-3 px-4 min-w-[130px]">Unit</th>
+                ${isEnglish
+                    ? englishCategories.map(category => `<th class="py-3 px-4 text-center">${escapeHtml(category.name)}</th>`).join('')
+                    : `<th class="py-3 px-2 text-left min-w-[110px] whitespace-nowrap">Passing Score</th>${isDirectMode ? '' : `<th class="py-3 px-4 text-center">${middleCol}</th>`}` }
+                <th class="py-3 px-4 text-right">${isOverallMode ? 'Average' : (isEnglish ? 'Total L & R' : 'Final Score')}</th>
                 <th class="py-3 px-4 text-center">Status</th>
             </tr>`;
         }
@@ -1152,7 +1225,7 @@
             const delayMs = Math.min(idx * 20, 280);
             const showPartial = Boolean(isCategoryMode && item.hasAnyScore);
             const failedCatHtml = isCategoryMode && Array.isArray(item.failedCategories) && item.failedCategories.length > 0
-                ? `<div class="mt-1 text-[10px] font-mono leading-tight text-rose-300/90 whitespace-normal">${item.failedCategories.map(c => `${escapeHtml(c.name)} (${c.correct}/${c.minCorrect})`).join(', ')}</div>`
+                ? `<div class="mt-1 text-[10px] font-mono leading-tight text-rose-300/90 whitespace-normal">${item.failedCategories.map(c => `${escapeHtml(formatCategoryName(c.name))} (${c.correct}/${c.minCorrect})`).join(', ')}</div>`
                 : '';
             return `<tr onclick="window.__openParticipantDetail('${escapeHtml(item.id)}')" style="animation-delay:${delayMs}ms" class="animate-row hover:bg-radar-500/10 transition cursor-pointer ${!item.isGraded && !showPartial ? 'opacity-55' : ''}">
                 <td class="py-2.5 px-4 text-center">${renderLaurelBadgeSvg(item.rankNumber, 'w-8 h-8')}</td>
@@ -1161,10 +1234,11 @@
                 <td class="py-3 px-4 font-semibold text-white leading-snug">${escapeHtml(item.name)}</td>
                 <td class="py-3 px-4 text-xs font-medium whitespace-nowrap">${pBatch ? `<span class="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold bg-amber-400/10 text-amber-200 border border-amber-400/25">${escapeHtml(formatBatchLabel(pBatch))}</span>` : '<span class="text-slate-500">-</span>'}</td>
                 <td class="py-3 px-4 text-xs font-medium whitespace-nowrap">${item.unit ? `<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-airspace-950/75 text-radar-300 border border-radar-400/25">${escapeHtml(item.unit)}</span>` : '<span class="text-slate-500">-</span>'}</td>
-                <td class="py-3 px-2 font-mono text-xs font-semibold text-slate-300 text-left">${item.passingScore !== null && item.passingScore !== undefined ? item.passingScore : '—'}</td>
-                ${isDirectMode ? '' : `<td class="py-3 px-4 font-mono text-xs font-semibold text-slate-300 text-center">${item.detailText}</td>`}
+                ${isEnglish
+                    ? englishCategories.map(category => `<td class="py-3 px-4 text-center font-mono text-xs text-slate-300">${item.categoryCorrectCounts?.[category.id] ?? '&mdash;'}</td>`).join('')
+                    : `<td class="py-3 px-2 font-mono text-xs font-semibold text-slate-300 text-left">${item.passingScore ?? '&mdash;'}</td>${isDirectMode ? '' : `<td class="py-3 px-4 font-mono text-xs font-semibold text-slate-300 text-center">${item.detailText}</td>`}` }
                 <td class="py-3 px-4 text-right font-mono tabular-nums font-bold ${!item.isGraded ? (showPartial ? 'text-radar-300' : 'text-slate-500') : (item.isPassed === true ? 'text-phosphor-400' : (item.isPassed === false ? 'text-rose-400' : 'text-radar-300'))}">${item.isGraded || showPartial ? item.finalScore : '—'}</td>
-                <td class="py-3 px-4 text-center">${renderPassBadgeHtml(item.status)}${failedCatHtml}</td>
+                <td class="py-3 px-4 text-center">${renderPassBadgeHtml(item.status)}${item.scoreNote ? `<div class="mt-1 text-[10px] text-slate-300">${escapeHtml(item.scoreNote)}</div>` : ''}${failedCatHtml}</td>
             </tr>`;
         }).join('');
 

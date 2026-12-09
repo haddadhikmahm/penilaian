@@ -51,12 +51,45 @@ function getRankWeight(rankStr) {
     return 99;
 }
 
+function compareNrpAscending(nrpA, nrpB) {
+    const a = String(nrpA || '').trim();
+    const b = String(nrpB || '').trim();
+    if (a && !b) return -1;
+    if (!a && b) return 1;
+    if (!a && !b) return 0;
+    const aDigits = /^\d+$/.test(a);
+    const bDigits = /^\d+$/.test(b);
+    if (aDigits && bDigits) {
+        const aNorm = a.replace(/^0+/, '') || '0';
+        const bNorm = b.replace(/^0+/, '') || '0';
+        if (aNorm.length !== bNorm.length) return aNorm.length - bNorm.length;
+        if (aNorm !== bNorm) return aNorm < bNorm ? -1 : 1;
+        if (a.length !== b.length) return a.length - b.length;
+    }
+    return a.localeCompare(b, 'en', { numeric: true, sensitivity: 'base' });
+}
+
 function compareParticipantsByRank(a, b) {
     const weightA = getRankWeight(a.rank);
     const weightB = getRankWeight(b.rank);
     if (weightA !== weightB) return weightA - weightB;
 
     // Stable sort: preserve original Excel / insertion order for identical ranks
+    const orderA = typeof a.originalOrder === 'number' ? a.originalOrder : 0;
+    const orderB = typeof b.originalOrder === 'number' ? b.originalOrder : 0;
+    if (orderA !== orderB) return orderA - orderB;
+
+    return String(a.name || '').localeCompare(String(b.name || ''), 'id', { sensitivity: 'base' });
+}
+
+function compareParticipantsForRanking(a, b) {
+    const weightA = getRankWeight(a.rank);
+    const weightB = getRankWeight(b.rank);
+    if (weightA !== weightB) return weightA - weightB;
+
+    const nrpCmp = compareNrpAscending(a.nrp, b.nrp);
+    if (nrpCmp !== 0) return nrpCmp;
+
     const orderA = typeof a.originalOrder === 'number' ? a.originalOrder : 0;
     const orderB = typeof b.originalOrder === 'number' ? b.originalOrder : 0;
     if (orderA !== orderB) return orderA - orderB;
@@ -168,7 +201,7 @@ function setSyncUiStatus(state, customText = '') {
     if (!dot || !text || !btn) return;
 
     const timeLabel = lastSuccessfulSyncAt
-        ? new Date(lastSuccessfulSyncAt).toLocaleTimeString()
+        ? new Date(lastSuccessfulSyncAt).toLocaleTimeString('en-US')
         : '';
     const isLocal = usesLocalWorkbookServer();
     const storageDesc = isLocal ? 'LAN Excel server' : 'Excel cloud storage';
@@ -547,16 +580,16 @@ function normalizeServerExamsPayload(result) {
             : 'questions';
         const isCategoryMode = isCategoryScoringMode(scoringMode);
         const categoryInputMode = isCategoryMode && ex.categoryInputMode === 'direct' ? 'direct' : 'questions';
-        const requireAllCategoriesPass = isCategoryMode
-            ? (ex.requireAllCategoriesPass !== undefined && ex.requireAllCategoriesPass !== null
-                ? Boolean(ex.requireAllCategoriesPass)
-                : scoringMode === 'entryTest')
-            : false;
+        const requireAllCategoriesPass = scoringMode === 'entryTest' ||
+            (isCategoryMode && scoringMode !== 'englishTest' && Boolean(ex.requireAllCategoriesPass));
         const rawCategories = isCategoryMode && Array.isArray(ex.categories) ? ex.categories : [];
         const categories = rawCategories.map((cat, idx) => {
             if (categoryInputMode === 'direct') {
-                const pVal = parseFloat(cat.passingScore);
-                const passingScore = !isNaN(pVal) ? Math.min(100, Math.max(0, formatCleanNumber(pVal))) : 75;
+                const hasExplicitCatPass = cat.passingScore !== null && cat.passingScore !== undefined && cat.passingScore !== '';
+                const pVal = hasExplicitCatPass ? parseFloat(cat.passingScore) : NaN;
+                const passingScore = hasExplicitCatPass && Number.isFinite(pVal)
+                    ? Math.min(100, Math.max(0, formatCleanNumber(pVal)))
+                    : (cat.passingScore === undefined && requireAllCategoriesPass ? 75 : null);
                 return {
                     id: String(cat.id || `entry_category_${idx + 1}`),
                     name: String(cat.name || `Category ${idx + 1}`),
@@ -594,13 +627,13 @@ function normalizeServerExamsPayload(result) {
         const hasNullPassing = ex.passingScore === null || ex.passingScore === '';
         const computedCategoryDefaultPassing = categoryInputMode === 'direct'
             ? (categories.length > 0
-                ? formatCleanNumber(categories.reduce((sum, c) => sum + c.passingScore, 0) / categories.length)
-                : 75)
+                ? getAverageCategoryPassingScore(categories)
+                : (requireAllCategoriesPass ? 75 : null))
             : (questionCount > 0 ? formatCleanNumber((overallPassingCorrect / questionCount) * 100) : 0);
-        const computedPassingScore = isCategoryMode
+        const computedPassingScore = scoringMode === 'englishTest' ? null : isCategoryMode
             ? (!requireAllCategoriesPass
                 ? (hasNullPassing ? null : (hasExplicitPassing ? Math.min(100, Math.max(0, formatCleanNumber(rawExplicitPassing))) : computedCategoryDefaultPassing))
-                : (hasNullPassing && isBatch1OnlyScope(ex.targetBatches) && overallPassingCorrect === 0 ? null : computedCategoryDefaultPassing))
+                : (hasNullPassing && overallPassingCorrect === 0 ? null : computedCategoryDefaultPassing))
             : (scoringMode === 'questions' && minCorrect !== null && questionCount > 0
                 ? formatCleanNumber((minCorrect / questionCount) * 100)
                 : (hasNullPassing ? null : getExamPassingScore(ex)));
@@ -642,7 +675,7 @@ function normalizeServerExamsPayload(result) {
                 const parsed = rawValue === null || rawValue === undefined || rawValue === '' ? null : Number(rawValue);
                 if (isCatDirect) {
                     return [category.id, parsed !== null && Number.isFinite(parsed)
-                        ? formatCleanNumber(Math.min(100, Math.max(0, parsed)))
+                        ? formatCleanNumber(Math.max(0, parsed))
                         : null];
                 }
                 return [category.id, Number.isInteger(parsed)
@@ -1079,7 +1112,7 @@ function getExamBatchFolderNameClient(exam) {
         return formatBatchFilterOptionLabel(scope.labelsByKey.get(k) || k);
     }).filter(Boolean);
     if (labels.length === 0) return '';
-    labels.sort((a, b) => a.localeCompare(b, 'id', { numeric: true, sensitivity: 'base' }));
+    labels.sort((a, b) => a.localeCompare(b, 'en', { numeric: true, sensitivity: 'base' }));
     return sanitizeExamFolderSegmentClient(labels.join(' & ')) || '';
 }
 
@@ -1284,11 +1317,11 @@ async function getStoredDirectoryHandle(key) {
 async function restoreParticipantWorkbook() {
     if (usesLocalWorkbookServer()) {
         try {
-            setParticipantWorkbookStatus('Loading data from data_peserta.xlsx...', 'saving');
+            setParticipantWorkbookStatus('Loading the participant workbook...', 'saving');
             await loadParticipantsFromLocalServer();
         } catch (error) {
             console.error('Unable to load participants from local workbook server:', error);
-            setParticipantWorkbookStatus(`Failed to read data_peserta.xlsx: ${error.message}`, 'error');
+            setParticipantWorkbookStatus(`Failed to read the participant workbook: ${error.message}`, 'error');
             showToast(`Failed to load participants from Excel: ${error.message}`, 'error');
         }
         return;
@@ -1507,7 +1540,7 @@ function applyServerParticipantsPayload(result, silent = false) {
         }
     }
 
-    setParticipantWorkbookStatus(`Connected: data_peserta.xlsx (${sorted.length} participants)`, 'connected');
+    setParticipantWorkbookStatus(`Participant workbook connected (${sorted.length} participants)`, 'connected');
 }
 
 async function loadParticipantsFromLocalServer(silent = false) {
@@ -1532,7 +1565,7 @@ async function refreshParticipantWorkbook() {
     if (usesSharedServer()) {
         try {
             await loadParticipantsFromLocalServer(false);
-            showToast('Participants reloaded from data_peserta.xlsx.', 'success');
+            showToast('Participants reloaded from the workbook.', 'success');
         } catch (error) {
             console.error('Unable to reload participants from workbook server:', error);
             setParticipantWorkbookStatus(`Failed to read Excel: ${error.message}`, 'error');
@@ -1541,7 +1574,7 @@ async function refreshParticipantWorkbook() {
         return;
     }
     if (!participantWorkbookHandle) {
-        showToast('Please connect data_peserta.xlsx first.', 'warning');
+        showToast('Please connect the participant workbook first.', 'warning');
         return;
     }
     try {
@@ -1595,7 +1628,7 @@ function participantWorkbookSnapshot() {
 function queueLocalWorkbookSave(snapshot) {
     if (snapshot === lastSyncedParticipantSnapshot || snapshot === pendingParticipantSnapshot) return;
     pendingParticipantSnapshot = snapshot;
-    setParticipantWorkbookStatus('Saving changes to data_peserta.xlsx...', 'saving');
+    setParticipantWorkbookStatus('Saving changes to the participant workbook...', 'saving');
     participantWorkbookWriteQueue = participantWorkbookWriteQueue
         .catch(() => undefined)
         .then(async () => {
@@ -1609,7 +1642,7 @@ function queueLocalWorkbookSave(snapshot) {
             if (!response.ok) throw new Error(result.error || 'Failed to save workbook.');
             if (snapshot === participantWorkbookSnapshot()) {
                 lastSyncedParticipantSnapshot = snapshot;
-                setParticipantWorkbookStatus(`Saved to data_peserta.xlsx (${result.count} participants).`, 'connected');
+                setParticipantWorkbookStatus(`Saved to the participant workbook (${result.count} participants).`, 'connected');
             }
         })
         .catch(error => {
@@ -1637,7 +1670,7 @@ function queueParticipantWorkbookSave(snapshot) {
             if (generation === participantWorkbookGeneration && handle === participantWorkbookHandle &&
                 snapshot === participantWorkbookSnapshot()) {
                 lastSyncedParticipantSnapshot = snapshot;
-                setParticipantWorkbookStatus(`Connected to ${handle.name}. Last saved ${new Date().toLocaleTimeString()}.`, 'connected');
+                setParticipantWorkbookStatus(`Connected to ${handle.name}. Last saved ${new Date().toLocaleTimeString('en-US')}.`, 'connected');
             }
         })
         .catch(error => {
@@ -1865,7 +1898,7 @@ function getAllKnownUnits() {
     };
     (appState.batches || []).forEach(b => (b.units || []).forEach(addUnit));
     (appState.participants || []).forEach(p => addUnit(p.unit));
-    return out.sort((a, b) => a.localeCompare(b, 'id', { sensitivity: 'base' }));
+    return out.sort((a, b) => a.localeCompare(b, 'en', { sensitivity: 'base' }));
 }
 
 function getAllKnownBatches() {
@@ -1981,14 +2014,14 @@ function getUnitsForBatch(batchName, candidateParticipants = appState.participan
 
     if (!batchName || batchName === 'all') {
         (candidateParticipants || []).forEach(p => addUnit(p.unit));
-        return out.sort((a, b) => a.localeCompare(b, 'id', { sensitivity: 'base' }));
+        return out.sort((a, b) => a.localeCompare(b, 'en', { sensitivity: 'base' }));
     }
 
     if (batchName === '__unassigned__') {
         (candidateParticipants || []).forEach(p => {
             if (!getParticipantBatch(p)) addUnit(p.unit);
         });
-        return out.sort((a, b) => a.localeCompare(b, 'id', { sensitivity: 'base' }));
+        return out.sort((a, b) => a.localeCompare(b, 'en', { sensitivity: 'base' }));
     }
 
     const targetLower = String(batchName).trim().toLowerCase();
@@ -2005,7 +2038,7 @@ function getUnitsForBatch(batchName, candidateParticipants = appState.participan
             addUnit(p.unit);
         }
     });
-    return out.sort((a, b) => a.localeCompare(b, 'id', { sensitivity: 'base' }));
+    return out.sort((a, b) => a.localeCompare(b, 'en', { sensitivity: 'base' }));
 }
 
 function getEffectiveExamBatchScopeClient(exam) {
@@ -2129,6 +2162,8 @@ function getCategoryInputMode(exam) {
 }
 
 function isStrictCategoryPass(exam) {
+    if (exam?.scoringMode === 'entryTest') return true;
+    if (exam?.scoringMode === 'englishTest') return false;
     const mode = getExamScoringMode(exam);
     if (!isCategoryScoringMode(mode)) return false;
     if (exam?.requireAllCategoriesPass !== undefined && exam?.requireAllCategoriesPass !== null) {
@@ -2176,7 +2211,13 @@ function getExamQuestionMinCorrect(exam) {
     return Math.min(totalQ, Math.max(0, Math.round((passing / 100) * totalQ)));
 }
 
+function getAverageCategoryPassingScore(categories) {
+    const scores = categories.map(category => parseFloat(category.passingScore)).filter(Number.isFinite);
+    return scores.length ? formatCleanNumber(scores.reduce((sum, score) => sum + score, 0) / scores.length) : null;
+}
+
 function getExamPassingScore(exam) {
+    if (exam?.scoringMode === 'englishTest') return null;
     const mode = getExamScoringMode(exam);
     if (isCategoryScoringMode(mode)) {
         if (!isStrictCategoryPass(exam)) {
@@ -2195,12 +2236,7 @@ function getExamPassingScore(exam) {
         }
         if (getCategoryInputMode(exam) === 'direct') {
             const cats = exam?.categories || [];
-            if (cats.length === 0) return 75;
-            const avgPass = cats.reduce((sum, cat) => {
-                const p = parseFloat(cat.passingScore);
-                return sum + (!isNaN(p) ? Math.min(100, Math.max(0, p)) : 75);
-            }, 0) / cats.length;
-            return formatCleanNumber(avgPass);
+            return getAverageCategoryPassingScore(cats);
         }
         const totalQuestions = getExamTotalQuestionCount(exam);
         const passingCorrect = getExamMinimumTotalCorrect(exam);
@@ -2258,7 +2294,7 @@ function evaluateParticipantScore(exam, participantId) {
                 detailText: 'Direct Score'
             };
         }
-        const score = Math.min(100, Math.max(0, parseFloat(record.directScore) || 0));
+        const score = Math.max(0, parseFloat(record.directScore) || 0);
         const cleanScore = formatCleanNumber(score);
         const isPassed = hasPassing ? cleanScore >= passingScore : null;
         return {
@@ -2272,7 +2308,7 @@ function evaluateParticipantScore(exam, participantId) {
             isPassed,
             status: isPassed === null ? 'Graded' : (isPassed ? 'Passed' : 'Failed'),
             finalScore: cleanScore,
-            detailText: '0–100 Scale'
+            detailText: 'Direct Score'
         };
     }
 
@@ -2292,7 +2328,7 @@ function evaluateParticipantScore(exam, participantId) {
             const isEntered = catInputMode === 'direct'
                 ? (rawValue !== null && rawValue !== undefined && rawValue !== '' && !isNaN(numVal))
                 : (rawValue !== null && rawValue !== undefined && rawValue !== '' && Number.isInteger(numVal));
-            const maxBound = catInputMode === 'direct' ? 100 : Math.max(1, parseInt(category.totalQuestions, 10) || 1);
+            const maxBound = catInputMode === 'direct' ? Infinity : Math.max(1, parseInt(category.totalQuestions, 10) || 1);
             const value = isEntered
                 ? formatCleanNumber(Math.min(maxBound, Math.max(0, numVal)))
                 : null;
@@ -2308,23 +2344,23 @@ function evaluateParticipantScore(exam, participantId) {
 
         if (catInputMode === 'direct') {
             const finalScore = hasAnyScore && categories.length > 0
-                ? formatCleanNumber(totalVal / categories.length)
+                ? formatCleanNumber(mode === 'englishTest' ? totalVal : totalVal / categories.length)
                 : 0;
             const failedCategories = strictRule
                 ? categories
                     .filter(category => {
-                        const req = !isNaN(parseFloat(category.passingScore)) ? parseFloat(category.passingScore) : 75;
+                        const req = parseFloat(category.passingScore);
                         return categoryCorrectCounts[category.id] !== null && categoryCorrectCounts[category.id] < req;
                     })
                     .map(category => ({
                         name: category.name,
                         correct: categoryCorrectCounts[category.id],
-                        minCorrect: !isNaN(parseFloat(category.passingScore)) ? parseFloat(category.passingScore) : 75
+                        minCorrect: parseFloat(category.passingScore)
                     }))
                 : [];
             const isPassed = isGraded
                 ? (strictRule
-                    ? ((!hasPassing || finalScore >= passingScore) && failedCategories.length === 0)
+                    ? (hasPassing ? finalScore >= passingScore && failedCategories.length === 0 : null)
                     : (hasPassing ? finalScore >= passingScore : null))
                 : null;
             return {
@@ -2337,6 +2373,9 @@ function evaluateParticipantScore(exam, participantId) {
                 directScore: isGraded ? finalScore : null,
                 categoryCorrectCounts,
                 hasAnyScore,
+                scoreNote: isGraded && typeof getCategoryScoreNote === 'function'
+                ? getCategoryScoreNote(exam, categoryCorrectCounts, finalScore)
+                : '',
                 failedCategories,
                 passingScore,
                 isPassed,
@@ -2378,6 +2417,9 @@ function evaluateParticipantScore(exam, participantId) {
             directScore: null,
             categoryCorrectCounts,
             hasAnyScore,
+            scoreNote: isGraded && typeof getCategoryScoreNote === 'function'
+                ? getCategoryScoreNote(exam, categoryCorrectCounts, finalScore)
+                : '',
             failedCategories,
             passingScore,
             isPassed,
@@ -2432,19 +2474,19 @@ function sortAndAssignRanks(list) {
     list.sort((a, b) => {
         if (a.isGraded && !b.isGraded) return -1;
         if (!a.isGraded && b.isGraded) return 1;
-        if (!a.isGraded && !b.isGraded) return compareParticipantsByRank(a, b);
+        if (!a.isGraded && !b.isGraded) return compareParticipantsForRanking(a, b);
         if (b.finalScore !== a.finalScore) return b.finalScore - a.finalScore;
-        return compareParticipantsByRank(a, b);
+        return compareParticipantsForRanking(a, b);
     });
 
     let currentRank = 0;
     let lastScore = null;
-    list.forEach((item, index) => {
+    list.forEach(item => {
         if (!item.isGraded) {
             item.rankNumber = null;
         } else {
             if (lastScore === null || item.finalScore < lastScore) {
-                currentRank = index + 1;
+                currentRank += 1;
                 lastScore = item.finalScore;
             }
             item.rankNumber = currentRank;
@@ -2712,7 +2754,7 @@ function renderMobileWorkspaceSheetContent(mode) {
             </div>
             <div class="p-3 rounded-xl bg-slate-50 border border-slate-200/70 text-xs text-slate-600 leading-relaxed">
                 <div class="font-bold text-slate-900">Preliminary Assessment</div>
-                <div class="text-[11px] text-slate-500 mt-0.5">Score & Ranking Portal • Satrad Workspace</div>
+                <div class="text-[11px] text-slate-500 mt-0.5">Score & Ranking Portal • Radar Unit Workspace</div>
             </div>
             <button type="button" onclick="closeMobileWorkspaceSheet(); logoutAdmin();"
                 class="w-full py-2.5 px-3 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold flex items-center justify-center gap-1.5 transition cursor-pointer">
@@ -2829,6 +2871,7 @@ function renderAll() {
 
 function formatExamOptionLabel(exam) {
     const mode = getExamScoringMode(exam);
+    if (mode === 'englishTest') return `${exam.title} (English)`;
     if (isCategoryScoringMode(mode)) {
         return `${exam.title} ${isStrictCategoryPass(exam) ? '(Entry)' : '(Category)'}`;
     }
@@ -3018,7 +3061,7 @@ function populateBatchFilterSelect(batchElId, candidateParticipants = appState.p
             batches.push(b);
         }
     });
-    batches.sort((a, b) => a.localeCompare(b, 'id', { numeric: true, sensitivity: 'base' }));
+    batches.sort((a, b) => a.localeCompare(b, 'en', { numeric: true, sensitivity: 'base' }));
 
     const prevBatch = batchEl.value || (includeAllOption ? 'all' : '');
     const batchOptionsHtml =
@@ -3128,37 +3171,37 @@ function getExamsForBatchAndUnitFilter(batchFilter = 'all', unitFilter = 'all') 
     });
 }
 
+let pendingRankingExamId = null;
+
 function syncRankingCascadeFilters() {
-    const selectedBatch = populateBatchFilterSelect('rankingBatchFilter', appState.participants);
-    const selectedUnit = populateUnitFilterSelect('rankingSatradFilter', selectedBatch, appState.participants);
     const examSelectEl = document.getElementById('rankingExamFilter');
+    if (!examSelectEl) return;
+
+    const batchEl = document.getElementById('rankingBatchFilter');
+    let selectedBatch = populateBatchFilterSelect('rankingBatchFilter', appState.participants);
+    const preferredExamId = pendingRankingExamId;
+    if (preferredExamId && batchEl) {
+        const matchesExam = batch => getExamsForBatchAndUnitFilter(batch).some(exam => exam.id === preferredExamId);
+        if (selectedBatch === 'all' || !matchesExam(selectedBatch)) {
+            const matchingBatch = Array.from(batchEl.options).find(option => option.value !== 'all' && matchesExam(option.value));
+            batchEl.value = matchingBatch?.value || 'all';
+            selectedBatch = batchEl.value;
+        }
+        const unitEl = document.getElementById('rankingSatradFilter');
+        if (unitEl) unitEl.value = 'all';
+    }
+    const selectedUnit = populateUnitFilterSelect('rankingSatradFilter', selectedBatch, appState.participants);
     const eligibleExams = getExamsForBatchAndUnitFilter(selectedBatch, selectedUnit);
 
-    if (examSelectEl) {
-        const previousVal = examSelectEl.value || 'all';
-        examSelectEl.innerHTML = '<option value="all">All Exams</option>' +
-            eligibleExams.map(e => {
-                const m = getExamScoringMode(e);
-                const suffix = isCategoryScoringMode(m)
-                    ? (isStrictCategoryPass(e) ? ' (Entry)' : ' (Category)')
-                    : '';
-                return `<option value="${escapeHtml(e.id)}">${escapeHtml(e.title)}${suffix}</option>`;
-            }).join('');
-        if (!selectedBatch || selectedBatch === 'all') {
-            examSelectEl.value = 'all';
-            setFilterSelectDisabledState(examSelectEl, true, 'Select a Batch first');
-        } else if (eligibleExams.length === 0) {
-            examSelectEl.value = 'all';
-            setFilterSelectDisabledState(examSelectEl, true, 'No exams for this batch');
-        } else {
-            setFilterSelectDisabledState(examSelectEl, false);
-            if (previousVal === 'all' || eligibleExams.some(e => e.id === previousVal)) {
-                examSelectEl.value = previousVal;
-            } else {
-                examSelectEl.value = 'all';
-            }
-        }
-    }
+    const previousVal = preferredExamId || examSelectEl.value || 'all';
+    const selectedExamExists = eligibleExams.some(exam => exam.id === previousVal);
+    pendingRankingExamId = null;
+    examSelectEl.innerHTML = '<option value="all">All Exams</option>' +
+        eligibleExams.map(exam => `<option value="${escapeHtml(exam.id)}">${escapeHtml(formatExamOptionLabel(exam))}</option>`).join('');
+    examSelectEl.value = selectedExamExists ? previousVal : 'all';
+    const needsBatch = (!selectedBatch || selectedBatch === 'all') && !selectedExamExists;
+    setFilterSelectDisabledState(examSelectEl, needsBatch || eligibleExams.length === 0,
+        needsBatch ? 'Select a Batch first' : 'No exams for this batch');
 }
 
 let pendingGradingFilterSyncExamId = null;
@@ -3450,13 +3493,15 @@ function renderGradingTable() {
         <th class="py-3 px-2 min-w-[95px]">Unit</th>
         ${isEntryTest
             ? categories.map(category => `<th class="py-3 px-2 text-center min-w-[130px]">
-                ${escapeHtml(category.name)}
+                ${escapeHtml(formatCategoryName(category.name))}
                 <span class="block text-[10px] font-medium normal-case">${isCatDirect
-                    ? `0–100 (Pass ${!isNaN(parseFloat(category.passingScore)) ? category.passingScore : 75})`
-                    : `Min ${category.minCorrect} / ${category.totalQuestions}`}</span>
+                    ? (Number.isFinite(category.passingScore) ? `Pass ${category.passingScore}` : '')
+                    : (isStrictCategoryPass(exam) || category.minCorrect > 0
+                        ? `Min ${category.minCorrect} / ${category.totalQuestions}`
+                        : `${category.totalQuestions} Questions`)}</span>
             </th>`).join('')
-            : `<th class="py-3 px-2 text-center min-w-[180px]">${isDirectMode ? 'Direct Score (0–100)' : 'Correct Answers'}</th>`}
-        <th class="py-3 px-2 text-right min-w-[125px]">Final Score (0–100)</th>
+            : `<th class="py-3 px-2 text-center min-w-[180px]">${isDirectMode ? 'Direct Score' : 'Correct Answers'}</th>`}
+        <th class="py-3 px-2 text-right min-w-[125px]">${mode === 'englishTest' ? 'Total L & R' : 'Final Score'}</th>
     </tr>`;
 
     if (filteredParticipants.length === 0) {
@@ -3473,7 +3518,8 @@ function renderGradingTable() {
         const record = examGrades[p.id] || {};
         const evalRes = evaluateParticipantScore(exam, p.id);
         const scoreIsVisible = evalRes.isGraded || (isEntryTest && evalRes.hasAnyScore);
-        const barWidth = scoreIsVisible ? Math.min(100, Math.max(0, evalRes.finalScore)) : 0;
+        const scoreScale = mode === 'englishTest' ? 990 : 100;
+        const barWidth = scoreIsVisible ? Math.min(100, Math.max(0, (evalRes.finalScore / scoreScale) * 100)) : 0;
 
         let inputCellHtml = '';
         if (isEntryTest) {
@@ -3485,7 +3531,7 @@ function renderGradingTable() {
                     <button type="button" id="btn-dec-${p.id}" onclick="adjustDirectScore('${p.id}', -1)" title="Decrease by 1"
                         ${directVal === '' || Number(directVal) <= 0 ? 'disabled' : ''}
                         class="w-7 h-7 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 active:bg-slate-200 disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-slate-50 text-slate-700 font-bold flex items-center justify-center transition cursor-pointer">−</button>
-                    <input type="number" step="any" min="0" max="100"
+                    <input type="number" step="any" min="0"
                         id="input-direct-${p.id}"
                         data-field="direct"
                         value="${directVal}"
@@ -3494,7 +3540,6 @@ function renderGradingTable() {
                         placeholder="-"
                         class="grade-input grade-input-direct w-20 h-7 text-center text-xs sm:text-sm font-mono font-bold rounded-lg border border-slate-200 bg-white focus:border-brand-600 focus:ring-2 focus:ring-brand-600/15 outline-none transition">
                     <button type="button" id="btn-inc-${p.id}" onclick="adjustDirectScore('${p.id}', 1)" title="Increase by 1"
-                        ${directVal !== '' && Number(directVal) >= 100 ? 'disabled' : ''}
                         class="w-7 h-7 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 active:bg-slate-200 disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-slate-50 text-slate-700 font-bold flex items-center justify-center transition cursor-pointer">+</button>
                 </div>`;
         } else {
@@ -3523,9 +3568,9 @@ function renderGradingTable() {
             ? categories.map(category => {
                 const correctValue = evalRes.categoryCorrectCounts[category.id];
                 const stepAttr = isCatDirect ? 'any' : '1';
-                const maxAttr = isCatDirect ? 100 : category.totalQuestions;
+                const maxAttr = isCatDirect ? '' : `max="${category.totalQuestions}"`;
                 return `<td class="py-3 px-2 text-center">
-                    <input type="number" step="${stepAttr}" min="0" max="${maxAttr}"
+                    <input type="number" step="${stepAttr}" min="0" ${maxAttr}
                         id="input-entry-${escapeHtml(category.id)}-${p.id}"
                         data-field="entry-category-${escapeHtml(category.id)}"
                         data-category-id="${escapeHtml(category.id)}"
@@ -3563,6 +3608,7 @@ function renderGradingTable() {
                             ${scoreIsVisible ? evalRes.finalScore : '—'}
                         </span>
                     </div>
+                    <div id="score-note-${p.id}" class="mt-0.5 text-[10px] leading-tight text-slate-600">${escapeHtml(evalRes.scoreNote || '')}</div>
                     <div id="failed-categories-${p.id}" title="${escapeHtml(formatFailedCategoriesTitle(evalRes.failedCategories))}" class="mt-0.5 text-[10px] leading-tight text-rose-600 truncate max-w-[170px] ${evalRes.failedCategories?.length ? '' : 'hidden'}">${escapeHtml(formatFailedCategoriesShort(evalRes.failedCategories))}</div>
                     <div class="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden mt-1 border border-slate-200/50">
                         <div id="score-bar-${p.id}" class="h-full rounded-full transition-all duration-200 ${!scoreIsVisible ? 'bg-transparent' : (!evalRes.isGraded ? 'bg-brand-500' : (evalRes.isPassed === true ? 'bg-emerald-600' : (evalRes.isPassed === false ? 'bg-rose-500' : 'bg-brand-600')))}" style="width: ${barWidth}%"></div>
@@ -3591,7 +3637,7 @@ function adjustDirectScore(participantId, delta) {
     const current = (examGrades[participantId] && examGrades[participantId].directScore !== null && examGrades[participantId].directScore !== undefined && examGrades[participantId].directScore !== '')
         ? parseFloat(examGrades[participantId].directScore)
         : 0;
-    const nextVal = Math.min(100, Math.max(0, formatCleanNumber(current + delta)));
+    const nextVal = Math.max(0, formatCleanNumber(current + delta));
     const inputEl = document.getElementById(`input-direct-${participantId}`);
     if (inputEl) inputEl.value = nextVal;
     updateDirectScore(participantId, nextVal, inputEl);
@@ -3628,7 +3674,7 @@ function setExamGradeField(exam, participantId, field, rawValue, maxAllowed, inp
     }
 
     let parsedVal = parseFloat(strVal);
-    if (isNaN(parsedVal)) {
+    if (!Number.isFinite(parsedVal)) {
         if (inputEl) inputEl.value = '';
         appState.grades[exam.id][participantId][field] = null;
         recordDirtyGradeEntry(exam.id, participantId, appState.grades[exam.id][participantId]);
@@ -3680,9 +3726,8 @@ function updateDirectScore(participantId, rawValue, inputElParam) {
         participantId,
         'directScore',
         rawValue,
-        100,
-        inputEl,
-        'Maximum direct score is 100.'
+        Infinity,
+        inputEl
     );
 }
 
@@ -3698,12 +3743,8 @@ function updateEntryTestCategoryScore(participantId, categoryId, rawValue, input
         const parsed = Number(raw);
         if (isCatDirect) {
             if (!Number.isFinite(parsed)) return;
-            const clamped = formatCleanNumber(Math.min(100, Math.max(0, parsed)));
-            correctCount = clamped;
-            if (inputEl && parsed > 100) {
-                inputEl.value = 100;
-                showToast('Category score cannot exceed 100.', 'warning');
-            } else if (inputEl && parsed < 0) {
+            correctCount = formatCleanNumber(Math.max(0, parsed));
+            if (inputEl && parsed < 0) {
                 inputEl.value = 0;
                 showToast('Category score cannot be negative.', 'warning');
             }
@@ -3738,7 +3779,7 @@ function updateEntryTestCategoryScore(participantId, categoryId, rawValue, input
 function formatFailedCategoriesShort(failedCategories) {
     const list = Array.isArray(failedCategories) ? failedCategories : [];
     if (list.length === 0) return '';
-    return list.map(c => `${c.name} (${c.correct}/${c.minCorrect})`).join(', ');
+    return list.map(c => `${formatCategoryName(c.name)} (${c.correct}/${c.minCorrect})`).join(', ');
 }
 
 function formatFailedCategoriesTitle(failedCategories) {
@@ -3754,6 +3795,9 @@ function updateRowDisplayOnly(exam, participantId) {
     if (passBadgeEl) {
         passBadgeEl.innerHTML = renderPassBadgeHtml(evalRes.status);
     }
+
+    const scoreNoteEl = document.getElementById(`score-note-${participantId}`);
+    if (scoreNoteEl) scoreNoteEl.textContent = evalRes.scoreNote || '';
 
     const failedCategoriesEl = document.getElementById(`failed-categories-${participantId}`);
     if (failedCategoriesEl) {
@@ -3773,12 +3817,13 @@ function updateRowDisplayOnly(exam, participantId) {
     const barEl = document.getElementById(`score-bar-${participantId}`);
     if (barEl) {
         const scoreIsVisible = evalRes.isGraded || (isCategoryScoringMode(mode) && evalRes.hasAnyScore);
-        const barWidth = scoreIsVisible ? Math.min(100, Math.max(0, evalRes.finalScore)) : 0;
+        const scoreScale = exam.scoringMode === 'englishTest' ? 990 : 100;
+        const barWidth = scoreIsVisible ? Math.min(100, Math.max(0, (evalRes.finalScore / scoreScale) * 100)) : 0;
         barEl.style.width = `${barWidth}%`;
         barEl.className = `h-full rounded-full transition-all duration-200 ${!scoreIsVisible ? 'bg-transparent' : (!evalRes.isGraded ? 'bg-brand-500' : (evalRes.isPassed === true ? 'bg-emerald-600' : (evalRes.isPassed === false ? 'bg-rose-500' : 'bg-brand-600')))}`;
     }
 
-    const maxLimit = mode === 'direct' ? 100 : exam.questionCount;
+    const maxLimit = mode === 'direct' ? Infinity : exam.questionCount;
     const currentVal = mode === 'direct' ? evalRes.directScore : evalRes.correctCount;
 
     const decBtn = document.getElementById(`btn-dec-${participantId}`);
@@ -3862,7 +3907,6 @@ function renderRankingTab() {
     const hasExams = appState.exams.length > 0;
 
     const avgEl = document.getElementById('statAvgScore');
-    const avgPassingNoteEl = document.getElementById('statAvgPassingNote');
     const passedCountEl = document.getElementById('statPassedCount');
     const passedRateEl = document.getElementById('statPassedRate');
     const failedCountEl = document.getElementById('statFailedCount');
@@ -3872,8 +3916,10 @@ function renderRankingTab() {
     const rankingThead = document.getElementById('rankingTableHead');
     const isDirectMode = !isOverallMode && selectedExam ? getExamScoringMode(selectedExam) === 'direct' : false;
     const isEntryTestMode = !isOverallMode && selectedExam ? isCategoryScoringMode(getExamScoringMode(selectedExam)) : false;
+    const isEnglish = getExamScoringMode(selectedExam) === 'englishTest';
+    const englishCategories = isEnglish ? (selectedExam.categories || []) : [];
     const middleColLabel = isOverallMode ? 'Exams Graded' : 'Correct';
-    const colSpan = isDirectMode ? 9 : 10;
+    const colSpan = 8 + (isEnglish ? englishCategories.length : (isDirectMode ? 0 : 1));
 
     if (rankingThead) {
         rankingThead.innerHTML = `<tr>
@@ -3883,16 +3929,16 @@ function renderRankingTab() {
             <th class="py-3 px-4 min-w-[190px]">Full Name</th>
             <th class="py-3 px-4 min-w-[100px]">Batch</th>
             <th class="py-3 px-4 min-w-[140px]">Unit</th>
-            <th class="py-3 px-2 text-left min-w-[120px] whitespace-nowrap">Passing Score</th>
-            ${isDirectMode ? '' : `<th class="py-3 px-4 text-center">${middleColLabel}</th>`}
-            <th class="py-3 px-4 text-right">${isOverallMode ? 'Average' : 'Final Score'}</th>
+            ${isEnglish
+                ? englishCategories.map(category => `<th class="py-3 px-4 text-center">${escapeHtml(formatCategoryName(category.name))}</th>`).join('')
+                : (isDirectMode ? '' : `<th class="py-3 px-4 text-center">${middleColLabel}</th>`)}
+            <th class="py-3 px-4 text-right">${isOverallMode ? 'Average' : (isEnglish ? 'Total L & R' : 'Final Score')}</th>
             <th class="py-3 px-4 text-center">Status</th>
         </tr>`;
     }
 
     if (!hasExams || (!isOverallMode && !selectedExam)) {
         avgEl.textContent = '0.00';
-        avgPassingNoteEl.textContent = 'Passing Score: -';
         passedCountEl.textContent = '0';
         passedRateEl.textContent = '0%';
         failedCountEl.textContent = '0';
@@ -3948,18 +3994,6 @@ function renderRankingTab() {
     failedCountEl.textContent = failedCount;
     failedRateEl.textContent = `${failPct}% of graded`;
 
-    if (isOverallMode) {
-        const examsWithPass = appState.exams.filter(ex => getExamPassingScore(ex) !== null);
-        if (examsWithPass.length > 0) {
-            const avgKkm = formatCleanNumber(examsWithPass.reduce((sum, ex) => sum + getExamPassingScore(ex), 0) / examsWithPass.length);
-            avgPassingNoteEl.textContent = `Avg Passing Score: ${avgKkm}`;
-        } else {
-            avgPassingNoteEl.textContent = 'No Passing Score';
-        }
-    } else {
-        const examPass = getExamPassingScore(selectedExam);
-        avgPassingNoteEl.textContent = examPass !== null ? `Passing Score: ${examPass}` : 'No Passing Score (Batch 1)';
-    }
 
     if (gradedList.length === 0) {
         avgEl.textContent = '0.00';
@@ -3969,12 +4003,12 @@ function renderRankingTab() {
         avgEl.textContent = avg.toFixed(2);
     }
 
-    // Top 3 Podium Cards
+    // Top 3 Podium Cards (1 representative per Rank 1, 2, 3 — highest military rank then smallest NRP on ties)
     const podiumContainer = document.getElementById('podiumContainer');
-    if (gradedList.length > 0) {
+    const top3 = [1, 2, 3].map(r => gradedList.find(item => item.rankNumber === r)).filter(Boolean);
+    if (top3.length > 0) {
         podiumContainer.classList.remove('hidden');
         podiumContainer.classList.add('grid');
-        const top3 = gradedList.slice(0, 3);
         const podiumThemes = [
             {
                 card: 'bg-gradient-to-br from-amber-50/90 via-white to-amber-50/40 border-amber-300/90',
@@ -3999,15 +4033,15 @@ function renderRankingTab() {
             }
         ];
 
-        podiumContainer.innerHTML = top3.map((item, i) => {
-            const theme = podiumThemes[i];
+        podiumContainer.innerHTML = top3.map(item => {
+            const theme = podiumThemes[(item.rankNumber || 1) - 1] || podiumThemes[0];
             const itemBatch = getParticipantBatch(item);
             const unitMeta = itemBatch ? `${itemBatch} • ${item.unit || '-'}` : (item.unit || '-');
             return `<div class="p-4 rounded-xl border ${theme.card} shadow-enterprise flex items-center justify-between gap-3">
                 <div class="min-w-0">
                     <div class="flex items-center gap-1.5 mb-1.5">
                         <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold ${theme.badge}">
-                            <i data-lucide="${theme.icon}" class="w-3 h-3"></i> ${theme.label}
+                            <i data-lucide="${theme.icon}" class="w-3 h-3"></i> ${item.rankNumber || theme.label}
                         </span>
                         ${item.rank ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-white/80 text-slate-700 border border-slate-200">${escapeHtml(item.rank)}</span>` : ''}
                     </div>
@@ -4068,15 +4102,17 @@ function renderRankingTab() {
             <td class="py-3 px-4 text-xs font-medium text-slate-600 whitespace-nowrap">
                 ${item.unit ? `<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-slate-100 text-slate-700 border border-slate-200/80">${escapeHtml(item.unit)}</span>` : '<span class="text-slate-400">-</span>'}
             </td>
-            <td class="py-3 px-2 text-left font-mono tabular-nums text-xs font-semibold text-slate-600 whitespace-nowrap">${item.passingScore !== null && item.passingScore !== undefined ? item.passingScore : '—'}</td>
-            ${isDirectMode ? '' : `<td class="py-3 px-4 text-center font-mono text-xs font-medium text-slate-600">${item.detailText}</td>`}
+            ${isEnglish
+                ? englishCategories.map(category => `<td class="py-3 px-4 text-center font-mono text-xs text-slate-600">${item.categoryCorrectCounts?.[category.id] ?? '&mdash;'}</td>`).join('')
+                : (isDirectMode ? '' : `<td class="py-3 px-4 text-center font-mono text-xs font-medium text-slate-600">${item.detailText}</td>`)}
             <td class="py-3 px-4 text-right font-mono tabular-nums font-bold text-sm sm:text-base ${!item.isGraded ? (isEntryTestMode && item.hasAnyScore ? 'text-brand-600' : 'text-slate-400') : (item.isPassed === true ? 'text-emerald-700' : (item.isPassed === false ? 'text-rose-600' : 'text-brand-700'))}">
                 ${item.isGraded || (isEntryTestMode && item.hasAnyScore) ? item.finalScore : '—'}
             </td>
             <td class="py-3 px-4 text-center">
                 ${item.isGraded || (isEntryTestMode && item.hasAnyScore) ? renderPassBadgeHtml(item.status) : '<span class="text-xs font-mono text-slate-400">—</span>'}
+                ${item.scoreNote ? `<div class="mt-1 text-[10px] text-slate-600">${escapeHtml(item.scoreNote)}</div>` : ''}
                 ${isEntryTestMode && item.failedCategories?.length
-                ? `<div class="mt-1 text-[10px] leading-tight text-rose-700 whitespace-normal">${item.failedCategories.map(category => `${escapeHtml(category.name)} (${category.correct}/${category.minCorrect})`).join(', ')}</div>`
+                ? `<div class="mt-1 text-[10px] leading-tight text-rose-700 whitespace-normal">${item.failedCategories.map(category => `${escapeHtml(formatCategoryName(category.name))} (${category.correct}/${category.minCorrect})`).join(', ')}</div>`
                 : ''}
             </td>
         </tr>`;
@@ -4344,8 +4380,8 @@ function renderParticipantsTable() {
         tbody.innerHTML = isWorkbookEmpty
             ? `<tr><td colspan="8" class="py-10 px-4 text-center">
                 <p class="text-sm font-semibold text-slate-700">No participants loaded</p>
-                <p class="mt-1 text-xs text-slate-500">Select data_peserta.xlsx to display participants here.</p>
-                <button onclick="connectParticipantWorkbook()" class="mt-3 px-4 py-2 rounded-lg bg-brand-600 text-white text-xs font-semibold hover:bg-brand-700 transition cursor-pointer">Select data_peserta.xlsx</button>
+                <p class="mt-1 text-xs text-slate-500">Select the participant workbook to display participants here.</p>
+                <button onclick="connectParticipantWorkbook()" class="mt-3 px-4 py-2 rounded-lg bg-brand-600 text-white text-xs font-semibold hover:bg-brand-700 transition cursor-pointer">Select Participant Workbook</button>
             </td></tr>`
             : `<tr><td colspan="8" class="py-10 text-center text-slate-500 text-xs sm:text-sm">No participants match this search or filter.</td></tr>`;
         return;
@@ -4561,15 +4597,15 @@ async function downloadLiveParticipantWorkbook() {
         const url = URL.createObjectURL(blob);
         const link = document.createElement('a');
         link.href = url;
-        link.download = 'data_peserta.xlsx';
+        link.download = 'participants.xlsx';
         document.body.appendChild(link);
         link.click();
         link.remove();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
-        showToast('Downloaded live data_peserta.xlsx.', 'success');
+        showToast('Downloaded the current participant workbook.', 'success');
     } catch (error) {
         if (error.message !== 'Authentication required.') {
-            showToast(`Failed to download data_peserta.xlsx: ${error.message}`, 'error');
+            showToast(`Failed to download the participant workbook: ${error.message}`, 'error');
         }
     }
 }
@@ -4977,12 +5013,12 @@ function getEntryTestImportCategories(headers) {
             });
             return;
         }
-        const dMatch = key.match(/^direct_category_(\d+)_passing_(\d+(?:_\d+)?)_name_(.+)$/);
+        const dMatch = key.match(/^direct_category_(\d+)_passing_(none|\d+(?:_\d+)?)_name_(.+)$/);
         if (dMatch) {
             const order = Number(dMatch[1]);
-            const passingScore = Number(dMatch[2].replace('_', '.'));
+            const passingScore = dMatch[2] === 'none' ? null : Number(dMatch[2].replace('_', '.'));
             const name = dMatch[3].split('_').filter(Boolean).map(part => part[0].toUpperCase() + part.slice(1)).join(' ');
-            if (!Number.isInteger(order) || !Number.isFinite(passingScore) || passingScore < 0 || passingScore > 100 || !name) {
+            if (!Number.isInteger(order) || (passingScore !== null && (!Number.isFinite(passingScore) || passingScore < 0 || passingScore > 100)) || !name) {
                 throw new Error(`Invalid Multi-Category direct score column: "${header}".`);
             }
             categories.push({
@@ -4991,7 +5027,7 @@ function getEntryTestImportCategories(headers) {
                 columnIndex,
                 id: `entry_category_${order}`,
                 name,
-                passingScore: formatCleanNumber(passingScore)
+                passingScore: passingScore === null ? null : formatCleanNumber(passingScore)
             });
         }
     });
@@ -5072,6 +5108,13 @@ function parseEntryTestScoreImport(aoa, worksheet, participants, activeExam = nu
         throw new Error('Multi-Category columns must be numbered consecutively starting at 1.');
     }
     const detectedInputMode = categories[0].inputMode === 'direct' ? 'direct' : 'questions';
+    const scoringMode = activeExam && isCategoryScoringMode(getExamScoringMode(activeExam))
+        ? getExamScoringMode(activeExam)
+        : options.scoringMode;
+    if (scoringMode === 'englishTest' && (detectedInputMode !== 'direct' || categories.length !== 2 ||
+        !['Listening', 'Reading'].every(name => categories.some(category => category.name === name)))) {
+        throw new Error('English import requires the Listening and Reading columns from the English template.');
+    }
     if (categories.some(c => c.inputMode !== detectedInputMode)) {
         throw new Error('Cannot mix Question-Based and Direct Score category columns in one sheet.');
     }
@@ -5082,9 +5125,9 @@ function parseEntryTestScoreImport(aoa, worksheet, participants, activeExam = nu
         const matches = activeCatMode === detectedInputMode &&
             configured.length === categories.length &&
             configured.every((category, index) => {
-                if (normalizeScoreHeaderKey(category.name) !== normalizeScoreHeaderKey(categories[index].name)) return false;
+                if (normalizeScoreHeaderKey(formatCategoryName(category.name)) !== normalizeScoreHeaderKey(formatCategoryName(categories[index].name))) return false;
                 if (detectedInputMode === 'direct') {
-                    const p1 = !isNaN(parseFloat(category.passingScore)) ? formatCleanNumber(parseFloat(category.passingScore)) : 75;
+                    const p1 = category.passingScore ?? null;
                     return p1 === categories[index].passingScore;
                 }
                 return category.totalQuestions === categories[index].totalQuestions &&
@@ -5125,20 +5168,19 @@ function parseEntryTestScoreImport(aoa, worksheet, participants, activeExam = nu
         const categoryCorrectCounts = {};
         categories.forEach(category => {
             const parsed = parseStrictScoreNumber(row[category.columnIndex]);
-            if (parsed.invalid) throw new Error(`Invalid ${category.name} score at row ${rowIndex + 1}.`);
+            if (parsed.invalid) throw new Error(`Invalid ${formatCategoryName(category.name)} score at row ${rowIndex + 1}.`);
             if (parsed.isEmpty) {
                 categoryCorrectCounts[category.id] = null;
                 return;
             }
             if (detectedInputMode === 'direct') {
                 if (parsed.value < 0) {
-                    throw new Error(`${category.name} score at row ${rowIndex + 1} cannot be negative.`);
+                    throw new Error(`${formatCategoryName(category.name)} score at row ${rowIndex + 1} cannot be negative.`);
                 }
-                if (parsed.value > 100) clampedCount++;
-                categoryCorrectCounts[category.id] = formatCleanNumber(Math.min(100, Math.max(0, parsed.value)));
+                categoryCorrectCounts[category.id] = formatCleanNumber(parsed.value);
             } else {
                 if (!Number.isInteger(parsed.value) || parsed.value < 0) {
-                    throw new Error(`${category.name} score at row ${rowIndex + 1} must be a non-negative whole number.`);
+                    throw new Error(`${formatCategoryName(category.name)} score at row ${rowIndex + 1} must be a non-negative whole number.`);
                 }
                 if (parsed.value > category.totalQuestions) clampedCount++;
                 categoryCorrectCounts[category.id] = Math.min(category.totalQuestions, parsed.value);
@@ -5156,28 +5198,24 @@ function parseEntryTestScoreImport(aoa, worksheet, participants, activeExam = nu
 
     const strictRule = activeExam && isCategoryScoringMode(getExamScoringMode(activeExam))
         ? isStrictCategoryPass(activeExam)
-        : Boolean(options.requireAllCategoriesPass);
+        : scoringMode === 'entryTest';
     const matchedBatch1Only = matchedParticipants.length > 0 && matchedParticipants.every(p => isBatch1Label(getParticipantBatch(p)));
-    const activeBatch1Only = Boolean(activeExam && isBatch1OnlyScope(activeExam.targetBatches));
-    const allowOptionalPassing = matchedBatch1Only || activeBatch1Only;
 
     if (detectedInputMode === 'direct') {
         const cleanCategories = categories.map(({ id, name, passingScore }) => ({ id, name, passingScore }));
-        const avgPassing = cleanCategories.length > 0
-            ? formatCleanNumber(cleanCategories.reduce((s, c) => s + c.passingScore, 0) / cleanCategories.length)
-            : 75;
+        const avgPassing = getAverageCategoryPassingScore(cleanCategories);
         const hasExplicitImportPass = options.overallPassingScore !== null && options.overallPassingScore !== undefined && !isNaN(parseFloat(options.overallPassingScore));
         const explicitPass = !strictRule && hasExplicitImportPass
             ? Math.min(100, Math.max(0, formatCleanNumber(parseFloat(options.overallPassingScore))))
-            : (allowOptionalPassing && options.overallPassingScore === null ? null : avgPassing);
+            : (options.overallPassingScore === null ? null : avgPassing);
         return {
-            scoringMode: 'category',
+            scoringMode,
             categoryInputMode: 'direct',
             requireAllCategoriesPass: strictRule,
             categories: cleanCategories,
             questionCount: null,
             overallPassingCorrect: undefined,
-            passingScore: strictRule ? avgPassing : explicitPass,
+            passingScore: scoringMode === 'englishTest' ? null : (strictRule ? avgPassing : explicitPass),
             inferredBatch1Only: matchedBatch1Only,
             importedGrades,
             importedCount: Object.keys(importedGrades).length,
@@ -5192,15 +5230,15 @@ function parseEntryTestScoreImport(aoa, worksheet, participants, activeExam = nu
     const hasExplicitImportPass = options.overallPassingScore !== null && options.overallPassingScore !== undefined && !isNaN(parseFloat(options.overallPassingScore));
     const explicitPass = !strictRule && hasExplicitImportPass
         ? Math.min(100, Math.max(0, formatCleanNumber(parseFloat(options.overallPassingScore))))
-        : (allowOptionalPassing && options.overallPassingScore === null ? null : computedPass);
+        : (options.overallPassingScore === null ? null : computedPass);
     return {
-        scoringMode: 'category',
+        scoringMode,
         categoryInputMode: 'questions',
         requireAllCategoriesPass: strictRule,
         categories: categories.map(({ id, name, totalQuestions, minCorrect }) => ({ id, name, totalQuestions, minCorrect })),
         questionCount,
         overallPassingCorrect: strictRule ? overallPassingCorrect : (explicitPass !== null ? Math.round((explicitPass / 100) * questionCount) : undefined),
-        passingScore: strictRule ? computedPass : explicitPass,
+        passingScore: strictRule ? (overallPassingCorrect > 0 ? computedPass : null) : explicitPass,
         inferredBatch1Only: matchedBatch1Only,
         importedGrades,
         importedCount: Object.keys(importedGrades).length,
@@ -5280,7 +5318,7 @@ function parseScoreImportWorkbook(arrayBuffer, scoringMode, participants, active
         throw new Error('The uploaded spreadsheet is empty.');
     }
     if (isCategoryScoringMode(mode)) {
-        return parseEntryTestScoreImport(aoa, worksheet, participants, activeExam, options);
+        return parseEntryTestScoreImport(aoa, worksheet, participants, activeExam, { ...options, scoringMode: mode });
     }
 
     const { headerRowIdx, nrpIdx, nameIdx, totalQIdx, passingIdx, correctIdx, scoreIdx } = findScoreHeaderIndices(aoa, mode);
@@ -5391,7 +5429,7 @@ function parseScoreImportWorkbook(arrayBuffer, scoringMode, participants, active
         }
     }
     const matchedBatch1Only = matchedParticipants.length > 0 && matchedParticipants.every(p => isBatch1Label(getParticipantBatch(p)));
-    const allowOptionalPassing = matchedBatch1Only || activeBatch1Only;
+    const allowOptionalPassing = true;
     if (passingScoresSet.size === 0 && !allowOptionalPassing) {
         if (passingIdx === -1) {
             throw new Error(`Missing required column(s) for ${mode === 'questions' ? 'Question-Based' : 'Direct Score'} import: passing_score.`);
@@ -5423,12 +5461,7 @@ function parseScoreImportWorkbook(arrayBuffer, scoringMode, participants, active
             }
             importedGrades[participantId] = { correctCount: cleanCorrect };
         } else {
-            let cleanDirect = formatCleanNumber(value);
-            if (cleanDirect > 100) {
-                cleanDirect = 100;
-                clampedCount++;
-            }
-            importedGrades[participantId] = { directScore: cleanDirect };
+            importedGrades[participantId] = { directScore: formatCleanNumber(value) };
         }
     });
 
@@ -5449,6 +5482,15 @@ function updateImportScoreTargetUI(targetValue) {
     if (titleGroup) {
         titleGroup.classList.toggle('hidden', targetValue !== 'new');
     }
+    const selectedMode = document.querySelector('input[name="importScoreMode"]:checked')?.value;
+    if (selectedMode) updateImportScoreModeUI(selectedMode);
+}
+
+function getImportCategoryPreset(activeExam = getActiveExam()) {
+    const useActive = document.querySelector('input[name="importScoreTarget"]:checked')?.value === 'active';
+    return useActive && activeExam && isCategoryScoringMode(getExamScoringMode(activeExam))
+        ? getExamScoringMode(activeExam)
+        : (document.getElementById('importCategoryPreset')?.value || 'entryTest');
 }
 
 function updateImportScoreModeUI(mode) {
@@ -5458,13 +5500,26 @@ function updateImportScoreModeUI(mode) {
     const helpText = document.getElementById('importScoresHelpText');
     const catOptionsGroup = document.getElementById('importCategoryOptionsGroup');
     const isCatMode = isCategoryScoringMode(mode);
-    const isStrictImport = Boolean(document.getElementById('importCategoryStrictToggle')?.checked);
+    const preset = getImportCategoryPreset(activeExam);
+    const useActive = document.querySelector('input[name="importScoreTarget"]:checked')?.value === 'active';
+    const presetInput = document.getElementById('importCategoryPreset');
+    if (presetInput) {
+        if (useActive) presetInput.value = preset;
+        else if (!['entryTest', 'englishTest'].includes(presetInput.value)) presetInput.value = 'entryTest';
+        presetInput.disabled = useActive;
+    }
+    const isEnglish = getImportCategoryPreset(activeExam) === 'englishTest';
+    const isStrictImport = preset === 'entryTest' || (useActive && activeExam && isStrictCategoryPass(activeExam));
+    document.querySelectorAll('input[name="importCategoryInputMode"]').forEach(input => {
+        input.disabled = isEnglish && input.value !== 'direct';
+        if (isEnglish && input.value === 'direct') input.checked = true;
+    });
     if (catOptionsGroup) {
         catOptionsGroup.classList.toggle('hidden', !isCatMode);
     }
     const importPassingGroup = document.getElementById('importCategoryPassingGroup');
     if (importPassingGroup) {
-        importPassingGroup.classList.toggle('hidden', !isCatMode || isStrictImport);
+        importPassingGroup.classList.toggle('hidden', !isCatMode || isStrictImport || isEnglish);
     }
     const catInputMode = isCatMode
         ? (document.querySelector('input[name="importCategoryInputMode"]:checked')?.value === 'direct' ? 'direct' : 'questions')
@@ -5476,17 +5531,17 @@ function updateImportScoreModeUI(mode) {
             : 'Downloaded template already includes complete participant rows (No, personnel_id, military_rank, full_name, batch, unit). Provide at least one of personnel_id or full_name (name must match exactly).';
     }
     const categories = isCatMode
-        ? (activeExam && isCategoryScoringMode(getExamScoringMode(activeExam)) && getCategoryInputMode(activeExam) === catInputMode
+        ? (useActive && activeExam && isCategoryScoringMode(getExamScoringMode(activeExam)) && getCategoryInputMode(activeExam) === catInputMode
             ? activeExam.categories || []
-            : getDefaultCategoriesForMode(catInputMode === 'direct' ? 'direct' : 'questions', catInputMode))
+            : getDefaultCategoriesForMode(getImportCategoryPreset(activeExam), catInputMode))
         : [];
     const cols = mode === 'direct'
         ? ['personnel_id (optional)', 'full_name (optional)', 'passing_score', 'score']
         : (isCatMode
             ? ['personnel_id (optional)', 'full_name (optional)', ...categories.map(category => (
                 catInputMode === 'direct'
-                    ? `${category.name} (0–100, passing ${!isNaN(parseFloat(category.passingScore)) ? category.passingScore : 75})`
-                    : `${category.name} (${category.totalQuestions} questions, min ${category.minCorrect})`
+                    ? `${formatCategoryName(category.name)}${Number.isFinite(category.passingScore) ? ` (passing ${category.passingScore})` : ''}`
+                    : `${formatCategoryName(category.name)} (${category.totalQuestions} questions, min ${category.minCorrect})`
             ))]
             : ['personnel_id (optional)', 'full_name (optional)', 'total_question', 'passing_score', 'Correct Answers']);
     container.innerHTML = cols
@@ -5546,21 +5601,14 @@ function openImportScoresModal() {
     const defaultCatInput = activeExam && isCategoryScoringMode(rawDefaultMode) ? getCategoryInputMode(activeExam) : 'questions';
     const catInputRadio = document.querySelector(`input[name="importCategoryInputMode"][value="${defaultCatInput}"]`);
     if (catInputRadio) catInputRadio.checked = true;
-    const strictImportToggle = document.getElementById('importCategoryStrictToggle');
-    if (strictImportToggle) {
-        strictImportToggle.checked = activeExam && isCategoryScoringMode(rawDefaultMode) ? isStrictCategoryPass(activeExam) : false;
-    }
+    const preset = document.getElementById('importCategoryPreset');
+    if (preset) preset.value = isCategoryScoringMode(rawDefaultMode) ? rawDefaultMode : 'entryTest';
     const importPassingInput = document.getElementById('importCategoryPassingInput');
     if (importPassingInput) {
         const activePass = activeExam && isCategoryScoringMode(rawDefaultMode) ? getExamPassingScore(activeExam) : null;
-        const activeIsBatch1 = activeExam && isBatch1OnlyScope(activeExam.targetBatches);
-        const batchFilterVal = document.getElementById('gradingBatchFilter')?.value || '';
-        const isBatch1Filter = isBatch1Label(batchFilterVal);
-        if (activeExam && isCategoryScoringMode(rawDefaultMode)) {
-            importPassingInput.value = activePass !== null ? activePass : '';
-        } else {
-            importPassingInput.value = (activeIsBatch1 || isBatch1Filter) ? '' : 75;
-        }
+        importPassingInput.value = activeExam && isCategoryScoringMode(rawDefaultMode) && activePass !== null
+            ? activePass
+            : '';
     }
     updateImportScoreModeUI(defaultMode);
 
@@ -5581,7 +5629,7 @@ function closeImportScoresModal() {
 
 function downloadScoreImportTemplate() {
     const selectedMode = document.querySelector('input[name="importScoreMode"]:checked')?.value;
-    const mode = ['direct', 'category', 'entryTest', 'englishTest', 'finalTest'].includes(selectedMode) ? selectedMode : 'questions';
+    const mode = selectedMode === 'category' ? getImportCategoryPreset() : (selectedMode === 'direct' ? 'direct' : 'questions');
     const isCatMode = isCategoryScoringMode(mode);
     const catInputMode = isCatMode
         ? (document.querySelector('input[name="importCategoryInputMode"]:checked')?.value === 'direct' ? 'direct' : 'questions')
@@ -5611,9 +5659,7 @@ function downloadScoreImportTemplate() {
     const scopedParticipants = filteredParticipants.length > 0 ? filteredParticipants : baseParticipants;
     const participants = sortByRank(scopedParticipants);
 
-    const participantsBatch1Only = participants.length > 0 && participants.every(p => isBatch1Label(getParticipantBatch(p)));
-    const isBatch1Template = (useActiveExam && isBatch1OnlyScope(activeExam.targetBatches)) || isBatch1Label(batchFilterVal) || participantsBatch1Only;
-    const activePassingVal = activeSupportsImport ? getExamPassingScore(activeExam) : (isBatch1Template ? null : 75);
+    const activePassingVal = activeSupportsImport ? getExamPassingScore(activeExam) : null;
     const passing = activePassingVal !== null && activePassingVal !== undefined ? activePassingVal : '';
     const activeCategoriesMatch = Boolean(
         useActiveExam &&
@@ -5623,7 +5669,7 @@ function downloadScoreImportTemplate() {
     const entryCategories = isCatMode
         ? (activeCategoriesMatch
             ? (activeExam.categories || [])
-            : getDefaultCategoriesForMode(catInputMode === 'direct' ? 'direct' : 'questions', catInputMode))
+            : getDefaultCategoriesForMode(getImportCategoryPreset(activeExam), catInputMode))
         : [];
 
     const existingExamGrades = useActiveExam ? (appState.grades?.[activeExam.id] || {}) : {};
@@ -5671,13 +5717,13 @@ function downloadScoreImportTemplate() {
                 ['batch', entry.batch],
                 ['unit', entry.unit],
                 ...entryCategories.map((category, categoryIndex) => {
-                    const nameSlug = normalizeScoreHeaderKey(category.name) || `category_${categoryIndex + 1}`;
+                    const nameSlug = normalizeScoreHeaderKey(formatCategoryName(category.name)) || `category_${categoryIndex + 1}`;
                     const catVal = canPrefillCategoryScore && rec?.categoryCorrectCounts
                         ? rec.categoryCorrectCounts[category.id]
                         : null;
                     const cellVal = (catVal !== null && catVal !== undefined) ? catVal : '';
                     if (catInputMode === 'direct') {
-                        const passStr = String(!isNaN(parseFloat(category.passingScore)) ? category.passingScore : 75).replace('.', '_');
+                        const passStr = String(category.passingScore ?? 'none').replace('.', '_');
                         return [`direct_category_${categoryIndex + 1}_passing_${passStr}_name_${nameSlug}`, cellVal];
                     }
                     const header = `entry_category_${categoryIndex + 1}_total_${category.totalQuestions}_min_${category.minCorrect}_name_${nameSlug}`;
@@ -5772,6 +5818,7 @@ async function applyParsedExamScoresImport({ parsed, targetMode, examTitle }) {
         targetExam = { ...draftExam, folderName };
         appState.exams.push(targetExam);
         appState.activeExamId = newId;
+        pendingRankingExamId = newId;
         appState.grades[newId] = { ...parsed.importedGrades };
     } else {
         const activeExam = getActiveExam();
@@ -5852,8 +5899,7 @@ async function submitImportScores(event) {
     const file = selectedScoreImportFile;
     const targetMode = document.querySelector('input[name="importScoreTarget"]:checked')?.value === 'new' ? 'new' : 'active';
     const selectedMode = document.querySelector('input[name="importScoreMode"]:checked')?.value;
-    const scoringMode = ['direct', 'category', 'entryTest', 'englishTest', 'finalTest'].includes(selectedMode) ? selectedMode : 'questions';
-    const requireAllCategoriesPass = Boolean(document.getElementById('importCategoryStrictToggle')?.checked);
+    const scoringMode = selectedMode === 'category' ? getImportCategoryPreset() : (selectedMode === 'direct' ? 'direct' : 'questions');
     const rawImportPassingStr = (document.getElementById('importCategoryPassingInput')?.value || '').trim();
     const rawImportPassing = parseFloat(rawImportPassingStr);
     const overallPassingScore = rawImportPassingStr === ''
@@ -5870,7 +5916,6 @@ async function submitImportScores(event) {
         const buffer = await file.arrayBuffer();
         const activeTarget = targetMode === 'active' ? getActiveExam() : null;
         const parsed = parseScoreImportWorkbook(buffer, scoringMode, appState.participants, activeTarget, {
-            requireAllCategoriesPass,
             overallPassingScore
         });
         const targetExam = await applyParsedExamScoresImport({ parsed, targetMode, examTitle });
@@ -5887,9 +5932,7 @@ async function submitImportScores(event) {
             showToast(
                 parsed.scoringMode === 'questions'
                     ? `${parsed.clampedCount} imported score(s) exceeded ${parsed.questionCount} questions and were capped.`
-                    : (isCategoryScoringMode(parsed.scoringMode)
-                        ? `${parsed.clampedCount} category score(s) exceeded their category question limit and were capped.`
-                        : `${parsed.clampedCount} imported score(s) exceeded 100 and were capped.`),
+                    : `${parsed.clampedCount} category score(s) exceeded their category question limit and were capped.`,
                 'warning'
             );
         }
@@ -6378,8 +6421,22 @@ function prepareReportSheetLayout(spec) {
         return Math.min(maxW, Math.max(minW, maxLen));
     });
 
-    // Visual spacer row
-    rows.push({ height: 10, cells: [] });
+    const group = spec.columnGroup;
+    if (group) {
+        const rowNum = rows.length + 1;
+        const groupCells = Array.from({ length: group.endColumn + 1 }, (_, col) => {
+            if (col < group.startColumn) return null;
+            return {
+                value: col === group.startColumn ? group.title : '',
+                style: 'tableHeaderCenter',
+                type: 'string'
+            };
+        });
+        rows.push({ height: 22, cells: groupCells });
+        mergeRanges.push(`${encodeExcelCol(group.startColumn)}${rowNum}:${encodeExcelCol(group.endColumn)}${rowNum}`);
+    } else {
+        rows.push({ height: 10, cells: [] });
+    }
 
     // Table Header Row (avoid wrapText when column already clears AutoFilter icon to prevent Protected View repaint flicker)
     const headerRowNum = rows.length + 1;
@@ -6667,9 +6724,9 @@ function buildSingleExamSheetSpec(exam, filters, sheetNameOverride = 'Leaderboar
 
     // Keep core fields (Exam Title, Scoring Mode, Total Questions, Passing Score) within rows 2-5 for disk parser compatibility
     const modeLabel = isDirectMode
-        ? 'Direct Score (0-100)'
+        ? 'Direct Score'
         : (isEntryTest
-            ? (isCatDirect ? 'Multi-Category (Direct Score 0-100)' : 'Multi-Category (Question-Based)')
+            ? (isCatDirect ? 'Multi-Category (Direct Score)' : 'Multi-Category (Question-Based)')
             : 'Questions (Correct / Wrong)');
     const summaryEntries = [
         ['Exam Title', exam.title],
@@ -6685,8 +6742,10 @@ function buildSingleExamSheetSpec(exam, filters, sheetNameOverride = 'Leaderboar
     if (isEntryTest && !isCatDirect) {
         summaryEntries.push(['Total Minimum Correct (sum of category minimums)', getExamMinimumTotalCorrect(exam)]);
     }
-    if (isEntryTest) {
-        summaryEntries.push(['Category Pass Rule', isStrictCategoryPass(exam) ? 'Must Pass Every Category (Entry Rule)' : 'Overall Score Only']);
+    if (mode === 'englishTest') {
+        summaryEntries.push(['Scoring Guide', 'TOEIC L&R - CEFR']);
+    } else if (isEntryTest) {
+        summaryEntries.push(['Category Pass Rule', isStrictCategoryPass(exam) ? 'Configured Category Thresholds' : 'Overall Score Only']);
     }
     const scopeLabel = formatExamScopeLabel(exam);
     if (scopeLabel) {
@@ -6727,7 +6786,7 @@ function buildSingleExamSheetSpec(exam, filters, sheetNameOverride = 'Leaderboar
         ? []
         : (isCatDirect
             ? categories.map(category => ({
-                title: `${category.name} (Pass ${formatCleanNumber(category.passingScore ?? 75)})`,
+                title: `${formatCategoryName(category.name)}${mode !== 'englishTest' && Number.isFinite(category.passingScore) ? ` (Pass ${category.passingScore})` : ''}`,
                 headerStyle: 'tableHeaderCenter',
                 minWch: 20,
                 maxWch: 26
@@ -6735,7 +6794,7 @@ function buildSingleExamSheetSpec(exam, filters, sheetNameOverride = 'Leaderboar
             : (isEntryTest
                 ? [
                     ...categories.map(category => ({
-                        title: `${category.name} (${category.minCorrect}/${category.totalQuestions})`,
+                        title: `${formatCategoryName(category.name)} (${category.minCorrect}/${category.totalQuestions})`,
                         headerStyle: 'tableHeaderCenter',
                         minWch: 20,
                         maxWch: 26
@@ -6749,9 +6808,10 @@ function buildSingleExamSheetSpec(exam, filters, sheetNameOverride = 'Leaderboar
                     { title: 'Total Questions', headerStyle: 'tableHeaderCenter', minWch: 21, maxWch: 22 }
                 ]));
     const tailColumns = [
-        { title: 'Final Score (0-100)', headerStyle: 'tableHeaderCenter', minWch: 25, maxWch: 26 },
+        { title: mode === 'englishTest' ? 'Total L & R' : 'Final Score', headerStyle: 'tableHeaderCenter', minWch: 25, maxWch: 26 },
         { title: 'Passing Score', headerStyle: 'tableHeaderCenter', minWch: 19, maxWch: 20 },
-        { title: 'Status', headerStyle: 'tableHeaderCenter', minWch: 15, maxWch: 16 }
+        { title: 'Status', headerStyle: 'tableHeaderCenter', minWch: 15, maxWch: 16 },
+        ...(['entryTest', 'englishTest'].includes(mode) ? [{ title: 'Score Note', headerStyle: 'tableHeaderCenter', minWch: 25, maxWch: 65 }] : [])
     ];
     const tableColumns = [...makeReportLeadingColumns(), ...modeColumns, ...tailColumns];
 
@@ -6760,24 +6820,25 @@ function buildSingleExamSheetSpec(exam, filters, sheetNameOverride = 'Leaderboar
         const isAlt = rowIdx % 2 === 1;
         const centerStyle = isAlt ? 'dataCenterAlt' : 'dataCenter';
         const mutedStyle = isAlt ? 'dataMutedAlt' : 'dataMuted';
-        const rankFormula = `IF(ISNUMBER(${scoreCol}${r}),COUNTIF($${scoreCol}$${firstDataRow}:$${scoreCol}$${lastDataRow},">"&${scoreCol}${r})+1,"-")`;
+        const rankFormula = null;
         const categoryStartCol = encodeExcelCol(leadingCount);
         const categoryEndCol = encodeExcelCol(leadingCount + categoryCount - 1);
         const categoryRange = `${categoryStartCol}${r}:${categoryEndCol}${r}`;
         const strictPass = isStrictCategoryPass(exam);
-        const categoryPassChecks = categories.map((category, index) =>
-            `${encodeExcelCol(leadingCount + index)}${r}>=${isCatDirect ? formatCleanNumber(category.passingScore ?? 75) : category.minCorrect}`
-        );
+        const categoryPassChecks = categories.flatMap((category, index) => {
+            const threshold = isCatDirect ? category.passingScore : category.minCorrect;
+            return Number.isFinite(threshold) ? [`${encodeExcelCol(leadingCount + index)}${r}>=${threshold}`] : [];
+        });
         const entryTestTotalCorrectCol = encodeExcelCol(leadingCount + categoryCount);
         const entryTestTotalQCol = encodeExcelCol(leadingCount + categoryCount + 1);
         const qCorrectCol = encodeExcelCol(leadingCount);
         const qTotalQCol = encodeExcelCol(leadingCount + 2);
         const entryTestStatusFormula = categoryCount > 0
-            ? (!hasPassing && (!strictPass || isCatDirect)
+            ? (!hasPassing
                 ? `IF(COUNT(${categoryRange})=${categoryCount},"Graded","Pending")`
                 : (isCatDirect
                     ? (strictPass
-                        ? `IF(COUNT(${categoryRange})=${categoryCount},IF(AND(${scoreCol}${r}>=${passingCol}${r},${categoryPassChecks.join(',')}),"Passed","Failed"),"Pending")`
+                        ? `IF(COUNT(${categoryRange})=${categoryCount},IF(AND(${[`${scoreCol}${r}>=${passingCol}${r}`, ...categoryPassChecks].join(',')}),"Passed","Failed"),"Pending")`
                         : `IF(COUNT(${categoryRange})=${categoryCount},IF(${scoreCol}${r}>=${passingCol}${r},"Passed","Failed"),"Pending")`)
                     : (!strictPass
                         ? `IF(COUNT(${categoryRange})=${categoryCount},IF(${scoreCol}${r}>=${passingCol}${r},"Passed","Failed"),"Pending")`
@@ -6827,7 +6888,7 @@ function buildSingleExamSheetSpec(exam, filters, sheetNameOverride = 'Leaderboar
             ? null
             : (isCatDirect
                 ? (categoryCount > 0
-                    ? `IF(COUNT(${categoryRange})=${categoryCount},ROUND(AVERAGE(${categoryRange}),2),"-")`
+                    ? `IF(COUNT(${categoryRange})=${categoryCount},ROUND(${mode === 'englishTest' ? 'SUM' : 'AVERAGE'}(${categoryRange}),2),"-")`
                     : '"-"')
                 : (isEntryTest
                     ? (categoryCount > 0
@@ -6842,7 +6903,8 @@ function buildSingleExamSheetSpec(exam, filters, sheetNameOverride = 'Leaderboar
             hasPassing
                 ? { value: passingScore, style: 'passingRef', type: 'number', formula: passingFormula }
                 : { value: '-', style: isAlt ? 'dataMutedAlt' : 'dataMuted', type: 'string' },
-            buildStatusCellSpec(item.status, statusFormula)
+            buildStatusCellSpec(item.status, statusFormula),
+            ...(['entryTest', 'englishTest'].includes(mode) ? [{ value: item.scoreNote || '', style: centerStyle, type: 'string' }] : [])
         ];
     });
 
@@ -6851,6 +6913,13 @@ function buildSingleExamSheetSpec(exam, filters, sheetNameOverride = 'Leaderboar
         bannerTitle: `${String(exam.title || 'Exam').toUpperCase()} — ASSESSMENT REPORT`,
         summaryEntries,
         tableColumns,
+        ...(isEntryTest && modeColumns.length > 0 ? {
+            columnGroup: {
+                title: mode === 'englishTest' ? 'TOEIC Like Test' : (mode === 'entryTest' ? 'Entry Test' : 'Multi-Category'),
+                startColumn: leadingCount,
+                endColumn: leadingCount + modeColumns.length
+            }
+        } : {}),
         dataRows,
         sheetRef: {
             passingRowNum,
@@ -6980,7 +7049,7 @@ async function exportOverallResultsToExcel() {
             };
         }),
         { title: 'Exams Graded', headerStyle: 'tableHeaderCenter', minWch: 18, maxWch: 19 },
-        { title: 'Average Score (0-100)', headerStyle: 'tableHeaderCenter', minWch: 27, maxWch: 28 },
+        { title: 'Average Score', headerStyle: 'tableHeaderCenter', minWch: 27, maxWch: 28 },
         { title: 'Passing Score', headerStyle: 'tableHeaderCenter', minWch: 19, maxWch: 20 },
         { title: 'Status', headerStyle: 'tableHeaderCenter', minWch: 15, maxWch: 16 }
     ];
@@ -6990,7 +7059,7 @@ async function exportOverallResultsToExcel() {
         const isAlt = rowIdx % 2 === 1;
         const examRange = `${firstExamCol}${r}:${lastExamCol}${r}`;
         const applicableCount = Math.max(0, item.applicableExamCount ?? examsCount);
-        const rankFormula = `IF(ISNUMBER(${avgScoreCol}${r}),COUNTIF($${avgScoreCol}$${firstDataRow}:$${avgScoreCol}$${lastDataRow},">"&${avgScoreCol}${r})+1,"-")`;
+        const rankFormula = null;
         const examsGradedFormula = `COUNT(${examRange})&" / ${applicableCount}"`;
         const avgFormula = applicableCount > 0
             ? `IF(COUNT(${examRange})>0,ROUND(SUM(${examRange})/${applicableCount},2),"-")`
@@ -7052,7 +7121,7 @@ async function exportOverallResultsToExcel() {
 
 async function exportResultsToExcel(targetExamId, silent = false) {
     const exam = targetExamId
-        ? (appState.exams.find(e => e.id === targetExamId) || getActiveExam())
+        ? appState.exams.find(e => e.id === targetExamId)
         : getActiveExam();
     if (!exam) {
         if (!silent) showToast('Create or select an exam before exporting results.', 'warning');
@@ -7166,12 +7235,11 @@ function setupModalListeners() {
             const isBatch1Exam = isBatch1OnlyScope(targetBatches);
 
             const selectedMode = document.querySelector('input[name="examScoringMode"]:checked')?.value;
-            const scoringMode = ['direct', 'category', 'entryTest', 'englishTest', 'finalTest'].includes(selectedMode) ? selectedMode : 'questions';
+            const scoringMode = selectedMode === 'category' ? getModalCategoryPreset() : (selectedMode === 'direct' ? 'direct' : 'questions');
             const isCatMode = isCategoryScoringMode(scoringMode);
-            const normalizedSaveMode = isCatMode ? 'category' : scoringMode;
             const categoryInputMode = isCatMode ? getSelectedModalCategoryInputMode() : 'questions';
-            const requireAllCategoriesPass = isCatMode ? Boolean(document.getElementById('categoryStrictPassToggle')?.checked) : false;
-            const entryTestConfig = isCatMode ? readEntryTestCategoriesFromForm(categoryInputMode, requireAllCategoriesPass, isBatch1Exam) : null;
+            const requireAllCategoriesPass = isCatMode && getSelectedModalStrictPassRule();
+            const entryTestConfig = isCatMode ? readEntryTestCategoriesFromForm(categoryInputMode, requireAllCategoriesPass, true) : null;
             if (isCatMode && !entryTestConfig) return;
             const questionCount = scoringMode === 'questions'
                 ? Math.min(500, Math.max(1, parseInt(document.getElementById('examQuestionCountInput').value, 10) || 44))
@@ -7180,11 +7248,6 @@ function setupModalListeners() {
             if (scoringMode === 'questions') {
                 const rawMinStr = (document.getElementById('examMinCorrectInput').value || '').trim();
                 if (rawMinStr === '') {
-                    if (!isBatch1Exam) {
-                        showToast(`Minimum correct must be between 0 and ${questionCount}.`, 'warning');
-                        document.getElementById('examMinCorrectInput')?.focus();
-                        return;
-                    }
                     minCorrect = null;
                 } else {
                     const rawMin = parseInt(rawMinStr, 10);
@@ -7206,14 +7269,13 @@ function setupModalListeners() {
                     ? null
                     : (questionCount > 0 ? formatCleanNumber((minCorrect / questionCount) * 100) : 0);
             } else if (rawPassingStr === '') {
-                if (!isBatch1Exam) {
-                    showToast('Passing score must be between 0 and 100.', 'warning');
-                    document.getElementById('examPassingScoreInput')?.focus();
-                    return;
-                }
                 passingScore = null;
+            } else if (isNaN(rawPassing) || rawPassing < 0 || rawPassing > 100) {
+                showToast('Passing score must be between 0 and 100.', 'warning');
+                document.getElementById('examPassingScoreInput')?.focus();
+                return;
             } else {
-                passingScore = !isNaN(rawPassing) ? Math.min(100, Math.max(0, formatCleanNumber(rawPassing))) : 75;
+                passingScore = Math.min(100, Math.max(0, formatCleanNumber(rawPassing)));
             }
             const categories = entryTestConfig ? entryTestConfig.categories : undefined;
             const overallPassingCorrect = entryTestConfig && categoryInputMode !== 'direct' ? entryTestConfig.overallPassingCorrect : undefined;
@@ -7281,7 +7343,7 @@ function setupModalListeners() {
                                 const parsed = Number(rawValue);
                                 if (categoryInputMode === 'direct') {
                                     return [category.id, !isNaN(parsed)
-                                        ? Math.min(100, Math.max(0, formatCleanNumber(parsed)))
+                                        ? Math.max(0, formatCleanNumber(parsed))
                                         : null];
                                 }
                                 return [category.id, Number.isInteger(parsed)
@@ -7295,7 +7357,7 @@ function setupModalListeners() {
                         }
                         if (isCategoryScoringMode(prevMode)) {
                             delete rec.categoryCorrectCounts;
-                            if (normalizedSaveMode === 'direct') {
+                            if (scoringMode === 'direct') {
                                 rec.directScore = null;
                             } else {
                                 rec.correctCount = null;
@@ -7303,7 +7365,7 @@ function setupModalListeners() {
                             resetForEntryTestCount++;
                             return;
                         }
-                        if (normalizedSaveMode === 'direct') {
+                        if (scoringMode === 'direct') {
                             if (prevMode === 'questions') {
                                 if (rec.correctCount !== null && rec.correctCount !== undefined && rec.correctCount !== '') {
                                     const correct = Math.min(prevQuestionCount, Math.max(0, parseFloat(rec.correctCount) || 0));
@@ -7336,11 +7398,11 @@ function setupModalListeners() {
                     const updatedExamDraft = {
                         ...prevExam,
                         title,
-                        scoringMode: normalizedSaveMode,
+                        scoringMode,
                         categoryInputMode: isCatMode ? categoryInputMode : undefined,
                         requireAllCategoriesPass: isCatMode ? requireAllCategoriesPass : undefined,
                         questionCount,
-                        minCorrect: normalizedSaveMode === 'questions' ? minCorrect : undefined,
+                        minCorrect: scoringMode === 'questions' ? minCorrect : undefined,
                         passingScore,
                         targetBatches,
                         targetUnits,
@@ -7390,11 +7452,11 @@ function setupModalListeners() {
                 const newExam = {
                     id: newId,
                     title,
-                    scoringMode: normalizedSaveMode,
+                    scoringMode,
                     categoryInputMode: isCatMode ? categoryInputMode : undefined,
                     requireAllCategoriesPass: isCatMode ? requireAllCategoriesPass : undefined,
                     questionCount,
-                    minCorrect: normalizedSaveMode === 'questions' ? minCorrect : undefined,
+                    minCorrect: scoringMode === 'questions' ? minCorrect : undefined,
                     passingScore,
                     targetBatches,
                     targetUnits,
@@ -7417,8 +7479,9 @@ function setupModalListeners() {
                     folderName
                 });
                 appState.activeExamId = newId;
+                pendingRankingExamId = newId;
                 appState.grades[newId] = {};
-                const examTypeLabel = normalizedSaveMode === 'direct'
+                const examTypeLabel = scoringMode === 'direct'
                     ? 'Direct Score'
                     : (isCatMode
                         ? `${categories.length} ${categoryInputMode === 'direct' ? 'Direct' : 'Question-Based'} categories`
@@ -7574,41 +7637,48 @@ function createEntryTestCategoryId() {
     return `entry_category_${Date.now()}_${entryTestCategorySequence}`;
 }
 
+function getModalCategoryPreset() {
+    return document.getElementById('examCategoryPreset')?.value || 'entryTest';
+}
+
 function getSelectedModalCategoryInputMode() {
+    if (getModalCategoryPreset() === 'englishTest') return 'direct';
     const selected = document.querySelector('input[name="categoryInputMode"]:checked')?.value;
     return selected === 'direct' ? 'direct' : 'questions';
 }
 
 function getSelectedModalStrictPassRule() {
-    return Boolean(document.getElementById('categoryStrictPassToggle')?.checked);
+    const preset = getModalCategoryPreset();
+    return preset === 'entryTest' || (preset !== 'englishTest' && document.getElementById('examCategoryPreset')?.dataset.legacyStrict === 'true');
 }
 
 function renderEntryTestCategoryRow(category, index, catInputMode = getSelectedModalCategoryInputMode(), isStrict = getSelectedModalStrictPassRule()) {
     const categoryId = String(category.id || createEntryTestCategoryId());
-    const categoryName = escapeHtml(category.name || `Category ${index + 1}`);
+    const categoryName = escapeHtml(formatCategoryName(category.name || `Category ${index + 1}`));
     const isDirect = catInputMode === 'direct';
     const strictRule = Boolean(isStrict);
+    const isEnglish = getModalCategoryPreset() === 'englishTest';
     const totalQuestions = Math.max(1, parseInt(category.totalQuestions, 10) || 10);
     const minCorrect = Math.min(totalQuestions, Math.max(0, parseInt(category.minCorrect, 10) || 0));
     const parsedPass = parseFloat(category.passingScore);
-    const passingScore = !isNaN(parsedPass) ? Math.min(100, Math.max(0, formatCleanNumber(parsedPass))) : 75;
+    const passingScore = Number.isFinite(parsedPass) ? Math.min(100, Math.max(0, formatCleanNumber(parsedPass))) : '';
     const colsClass = isDirect
         ? (strictRule ? 'sm:grid-cols-2' : 'sm:grid-cols-1')
         : (strictRule ? 'sm:grid-cols-3' : 'sm:grid-cols-2');
     return `<div data-entry-test-category="${escapeHtml(categoryId)}" data-preserved-min-correct="${minCorrect}" data-preserved-passing="${passingScore}" class="rounded-lg border border-slate-200 bg-slate-50/60 p-3 space-y-2">
         <div class="flex items-center justify-between gap-2">
             <span class="text-xs font-semibold text-slate-700">Category ${index + 1}</span>
-            <button type="button" onclick="removeEntryTestCategoryRow(this)" class="px-2 py-1 rounded-md text-[11px] font-semibold text-rose-600 hover:bg-rose-50 transition cursor-pointer">Remove</button>
+            ${isEnglish ? '' : '<button type="button" onclick="removeEntryTestCategoryRow(this)" class="px-2 py-1 rounded-md text-[11px] font-semibold text-rose-600 hover:bg-rose-50 transition cursor-pointer">Remove</button>'}
         </div>
         <div class="grid grid-cols-1 ${colsClass} gap-2">
             <div>
                 <label class="block text-[11px] font-semibold text-slate-600 mb-1">Category Name</label>
-                <input type="text" data-entry-category-name value="${categoryName}" maxlength="80"
+                <input type="text" data-entry-category-name ${isEnglish ? 'readonly' : ''} value="${categoryName}" maxlength="80"
                     class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white focus:border-brand-600 outline-none text-xs transition">
             </div>
             ${isDirect
                 ? (strictRule ? `<div>
-                    <label class="block text-[11px] font-semibold text-slate-600 mb-1">Passing Score (0–100)</label>
+                    <label class="block text-[11px] font-semibold text-slate-600 mb-1">Passing Score (optional)</label>
                     <input type="number" data-entry-category-passing min="0" max="100" step="any" value="${passingScore}" oninput="updateEntryTestCategoryTotals()"
                         class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white focus:border-brand-600 outline-none text-xs font-mono transition">
                 </div>` : '')
@@ -7637,13 +7707,14 @@ function renderEntryTestCategories(categories, catInputMode = getSelectedModalCa
 }
 
 function addEntryTestCategoryRow() {
+    if (getModalCategoryPreset() === 'englishTest') return;
     const container = document.getElementById('entryTestCategoriesContainer');
     if (!container) return;
     const catInputMode = getSelectedModalCategoryInputMode();
     const isStrict = getSelectedModalStrictPassRule();
     const index = container.querySelectorAll('[data-entry-test-category]').length;
     const newRowData = catInputMode === 'direct'
-        ? { id: createEntryTestCategoryId(), name: `Category ${index + 1}`, passingScore: 75 }
+        ? { id: createEntryTestCategoryId(), name: `Category ${index + 1}`, passingScore: null }
         : { id: createEntryTestCategoryId(), name: `Category ${index + 1}`, totalQuestions: 10, minCorrect: 0 };
     container.insertAdjacentHTML('afterbegin', renderEntryTestCategoryRow(newRowData, index, catInputMode, isStrict));
     container.scrollTop = 0;
@@ -7654,6 +7725,7 @@ function addEntryTestCategoryRow() {
 }
 
 function removeEntryTestCategoryRow(button) {
+    if (getModalCategoryPreset() === 'englishTest') return;
     const row = button.closest('[data-entry-test-category]');
     if (row) row.remove();
     updateEntryTestCategoryTotals();
@@ -7690,21 +7762,16 @@ function updateEntryTestCategoryTotals() {
     const rows = Array.from(container.querySelectorAll('[data-entry-test-category]'));
 
     if (catInputMode === 'direct') {
-        totalLabel.textContent = `${rows.length} ${rows.length === 1 ? 'category' : 'categories'} • Direct 0–100`;
+        totalLabel.textContent = `${rows.length} ${rows.length === 1 ? 'category' : 'categories'} • Direct Score`;
         if (isStrict) {
             const passingInputs = Array.from(container.querySelectorAll('[data-entry-category-passing]'));
-            const avgPass = passingInputs.length > 0
-                ? formatCleanNumber(passingInputs.reduce((sum, input) => {
-                    const v = parseFloat(input.value);
-                    return sum + (!isNaN(v) ? Math.min(100, Math.max(0, v)) : 75);
-                }, 0) / passingInputs.length)
-                : 75;
-            if (passingInput) passingInput.value = avgPass;
-            minimumCorrectLabel.textContent = `Overall avg passing score: ${avgPass}`;
+            const avgPass = getAverageCategoryPassingScore(passingInputs.map(input => ({ passingScore: input.value })));
+            if (passingInput) passingInput.value = avgPass ?? '';
+            minimumCorrectLabel.textContent = `Overall avg passing score: ${avgPass ?? 'Optional (none)'}`;
         } else {
             minimumCorrectLabel.textContent = overallPassVal !== null
                 ? `Overall passing score: ${overallPassVal}`
-                : 'Overall passing score: Optional (Batch 1)';
+                : 'Overall passing score: Optional (none)';
         }
         return;
     }
@@ -7721,11 +7788,11 @@ function updateEntryTestCategoryTotals() {
     } else {
         minimumCorrectLabel.textContent = overallPassVal !== null
             ? `Overall passing score: ${overallPassVal}`
-            : 'Overall passing score: Optional (Batch 1)';
+            : 'Overall passing score: Optional (none)';
     }
 }
 
-function readEntryTestCategoriesFromForm(catInputMode = getSelectedModalCategoryInputMode(), isStrict = getSelectedModalStrictPassRule(), allowOptionalPassing = false) {
+function readEntryTestCategoriesFromForm(catInputMode = getSelectedModalCategoryInputMode(), isStrict = getSelectedModalStrictPassRule(), allowOptionalPassing = true) {
     const container = document.getElementById('entryTestCategoriesContainer');
     const rows = Array.from(container?.querySelectorAll('[data-entry-test-category]') || []);
     if (rows.length === 0) {
@@ -7768,14 +7835,15 @@ function readEntryTestCategoriesFromForm(catInputMode = getSelectedModalCategory
         names.add(normalizedName);
 
         if (isDirect) {
-            let catPass = explicitOverallPass !== null ? explicitOverallPass : 75;
+            let catPass = null;
             if (strictRule) {
-                const rawPass = parseFloat(row.querySelector('[data-entry-category-passing]')?.value);
-                if (isNaN(rawPass) || rawPass < 0 || rawPass > 100) {
+                const rawPass = row.querySelector('[data-entry-category-passing]')?.value.trim() || '';
+                const parsedPass = Number(rawPass);
+                if (rawPass && (!Number.isFinite(parsedPass) || parsedPass < 0 || parsedPass > 100)) {
                     showToast(`Passing score for category "${name}" must be between 0 and 100.`, 'warning');
                     return null;
                 }
-                catPass = formatCleanNumber(rawPass);
+                catPass = rawPass ? formatCleanNumber(parsedPass) : null;
             } else {
                 const preservedPass = parseFloat(row.dataset.preservedPassing);
                 if (!isNaN(preservedPass)) catPass = Math.min(100, Math.max(0, formatCleanNumber(preservedPass)));
@@ -7783,7 +7851,7 @@ function readEntryTestCategoriesFromForm(catInputMode = getSelectedModalCategory
             categories.push({
                 id: row.dataset.entryTestCategory,
                 name,
-                passingScore: explicitOverallPass === null && !strictRule ? null : catPass
+                passingScore: catPass
             });
         } else {
             const totalQuestions = Number(row.querySelector('[data-entry-category-questions]')?.value);
@@ -7814,19 +7882,19 @@ function readEntryTestCategoriesFromForm(catInputMode = getSelectedModalCategory
         return null;
     }
     if (isDirect) {
-        const avgPassing = categories.reduce((sum, category) => sum + (category.passingScore ?? 75), 0) / categories.length;
+        const avgPassing = getAverageCategoryPassingScore(categories);
         return {
             categories,
             totalQuestionCount: 0,
             overallPassingCorrect: 0,
-            passingScore: strictRule ? formatCleanNumber(avgPassing) : explicitOverallPass
+            passingScore: getModalCategoryPreset() === 'englishTest' ? null : (strictRule ? avgPassing : explicitOverallPass)
         };
     }
     const overallPassingCorrect = strictRule
         ? categories.reduce((sum, category) => sum + category.minCorrect, 0)
         : (explicitOverallPass !== null ? Math.round((explicitOverallPass / 100) * totalQuestionCount) : null);
     const passingScore = strictRule
-        ? (totalQuestionCount > 0 ? formatCleanNumber((overallPassingCorrect / totalQuestionCount) * 100) : 0)
+        ? (overallPassingCorrect > 0 ? formatCleanNumber((overallPassingCorrect / totalQuestionCount) * 100) : null)
         : explicitOverallPass;
     return { categories, totalQuestionCount, overallPassingCorrect, passingScore };
 }
@@ -7841,7 +7909,7 @@ function updateExamMinCorrectPreview() {
     minInput.max = String(totalQ);
     const rawStr = (minInput.value || '').trim();
     if (rawStr === '') {
-        hintEl.textContent = 'Optional for Batch 1 (no passing score)';
+        hintEl.textContent = 'Optional (leave blank for no passing score)';
         return;
     }
     const rawMin = parseInt(rawStr, 10);
@@ -7856,37 +7924,31 @@ function updateExamMinCorrectPreview() {
     }
 }
 
-function getDefaultCategoriesForMode(preset = 'questions', catInputMode = 'questions') {
-    const isDirect = catInputMode === 'direct' || preset === 'direct';
-    return [isDirect
-        ? { id: createEntryTestCategoryId(), name: 'Category 1', passingScore: 75 }
-        : { id: createEntryTestCategoryId(), name: 'Category 1', totalQuestions: 10, minCorrect: 0 }];
+function getDefaultCategoriesForMode(preset, inputMode) {
+    const names = preset === 'englishTest'
+        ? ['Listening', 'Reading']
+        : (preset === 'entryTest' ? ['Electronics & RF', 'Radar & Microwave', 'SSR', 'Linux & Diagnostics'] : ['Category 1']);
+    return names.map(name => ({
+        id: createEntryTestCategoryId(),
+        name,
+        ...(inputMode === 'direct' ? { passingScore: null } : { totalQuestions: 10, minCorrect: 0 })
+    }));
 }
 
-function updateCategoryConfigHintUI() {
-    const strictToggle = document.getElementById('categoryStrictPassToggle');
-    const strictBadge = document.getElementById('categoryStrictBadge');
-    const entryTestHint = document.getElementById('entryTestConfigHint');
-    const isStrict = Boolean(strictToggle?.checked);
-    const catInputMode = getSelectedModalCategoryInputMode();
-
-    if (strictBadge) {
-        strictBadge.textContent = isStrict ? 'ON' : 'OFF';
-        strictBadge.className = isStrict
-            ? 'px-1.5 py-0.5 rounded text-[9px] font-bold uppercase bg-emerald-100 text-emerald-700'
-            : 'px-1.5 py-0.5 rounded text-[9px] font-bold uppercase bg-slate-200 text-slate-600';
-    }
-    if (entryTestHint) {
-        if (isStrict) {
-            entryTestHint.textContent = catInputMode === 'direct'
-                ? 'Entry rule ON: failing any single category score (< passing) fails the entire exam.'
-                : 'Entry rule ON: failing any single category minimum fails the entire exam.';
-        } else {
-            entryTestHint.textContent = catInputMode === 'direct'
-                ? 'Overall pass/fail uses average score only (failing 1 category does not fail the exam).'
-                : 'Overall pass/fail uses total correct only (failing 1 category does not fail the exam).';
-        }
-    }
+function syncCategoryPresetUI() {
+    const preset = getModalCategoryPreset();
+    const isEnglish = preset === 'englishTest';
+    const hint = document.getElementById('examCategoryPresetHint');
+    const hints = {
+        entryTest: 'Category pass rules apply automatically to configured thresholds.',
+        englishTest: 'The CEFR level is based on the total Listening and Reading score.'
+    };
+    if (hint) hint.textContent = hints[preset] || '';
+    document.querySelectorAll('input[name="categoryInputMode"]').forEach(input => {
+        input.disabled = isEnglish && input.value !== 'direct';
+        if (isEnglish && input.value === 'direct') input.checked = true;
+    });
+    document.getElementById('addEntryTestCategoryButton')?.classList.toggle('hidden', isEnglish);
 }
 
 function readPreservedModalCategoryRows() {
@@ -7900,7 +7962,7 @@ function readPreservedModalCategoryRows() {
             ? Math.min(totalQuestions, Math.max(0, parseInt(minInput.value, 10) || 0))
             : Math.min(totalQuestions, Math.max(0, parseInt(row.dataset.preservedMinCorrect, 10) || 0));
         const rawPass = passInput ? parseFloat(passInput.value) : parseFloat(row.dataset.preservedPassing);
-        const passingScore = !isNaN(rawPass) ? Math.min(100, Math.max(0, formatCleanNumber(rawPass))) : 75;
+        const passingScore = Number.isFinite(rawPass) ? Math.min(100, Math.max(0, formatCleanNumber(rawPass))) : null;
         return {
             id: row.dataset.entryTestCategory || createEntryTestCategoryId(),
             name: (row.querySelector('[data-entry-category-name]')?.value || '').trim() || `Category ${idx + 1}`,
@@ -7916,26 +7978,15 @@ function syncExamBatch1OptionalPassingUI(autoAdjustValues = false) {
     const isDirect = selectedMode === 'direct';
     const isCategoryMode = isCategoryScoringMode(selectedMode);
     const isQuestions = !isDirect && !isCategoryMode;
-    const isStrict = isCategoryMode && getSelectedModalStrictPassRule();
-    const { batches } = getExamTargetSelectionsFromDom();
-    const isBatch1 = isBatch1OnlyScope(batches);
 
     const minCorrectInput = document.getElementById('examMinCorrectInput');
     const passingInput = document.getElementById('examPassingScoreInput');
 
     if (minCorrectInput) {
-        minCorrectInput.required = isQuestions && !isBatch1;
-        if (autoAdjustValues) {
-            if (isBatch1 && minCorrectInput.value === '33') minCorrectInput.value = '';
-            else if (!isBatch1 && minCorrectInput.value === '') minCorrectInput.value = '33';
-        }
+        minCorrectInput.required = false;
     }
     if (passingInput) {
-        passingInput.required = (isDirect || (isCategoryMode && !isStrict)) && !isBatch1;
-        if (autoAdjustValues && !isStrict) {
-            if (isBatch1 && passingInput.value === '75') passingInput.value = '';
-            else if (!isBatch1 && passingInput.value === '') passingInput.value = '75';
-        }
+        passingInput.required = false;
     }
     if (isQuestions) updateExamMinCorrectPreview();
     if (isCategoryMode) updateEntryTestCategoryTotals();
@@ -7948,7 +7999,7 @@ function syncModalPassingScoreField(mode) {
     const passingGroup = document.getElementById('examPassingScoreGroup');
     const passingInput = document.getElementById('examPassingScoreInput');
     const passingHint = document.getElementById('examPassingScoreHint');
-    const showPassing = isDirect || isCategoryMode;
+    const showPassing = isDirect || (isCategoryMode && !isStrict && getModalCategoryPreset() !== 'englishTest');
 
     if (passingGroup) {
         passingGroup.classList.toggle('hidden', !showPassing);
@@ -7963,33 +8014,27 @@ function syncModalPassingScoreField(mode) {
     }
     if (passingHint) {
         if (!isCategoryMode) {
-            passingHint.classList.add('hidden');
-            passingHint.textContent = '';
+            passingHint.classList.toggle('hidden', !isDirect);
+            passingHint.textContent = isDirect
+                ? 'Optional. Leave blank to enter scores without pass/fail.'
+                : '';
         } else {
             passingHint.classList.remove('hidden');
             passingHint.textContent = isStrict
                 ? 'Auto-calculated from the per-category minimum thresholds below.'
-                : 'Overall Passing Score (0–100) required to pass this exam.';
+                : 'Optional overall Passing Score (0–100). Leave blank to grade scores without pass/fail.';
         }
     }
     syncExamBatch1OptionalPassingUI(false);
 }
 
-function handleCategoryStrictPassToggleChange() {
-    const catInputMode = getSelectedModalCategoryInputMode();
-    const isStrict = getSelectedModalStrictPassRule();
-    const preserved = readPreservedModalCategoryRows();
-    const nextRows = preserved.length > 0 ? preserved : getDefaultCategoriesForMode('questions', catInputMode);
-    renderEntryTestCategories(nextRows, catInputMode, isStrict);
-    if (!isStrict) {
-        const passingInput = document.getElementById('examPassingScoreInput');
-        if (passingInput && (passingInput.value === '' || Number(passingInput.value) === 0)) {
-            passingInput.value = 75;
-        }
-    }
-    updateCategoryConfigHintUI();
+function handleCategoryPresetChange() {
+    const preset = getModalCategoryPreset();
+    syncCategoryPresetUI();
+    const inputMode = getSelectedModalCategoryInputMode();
+    document.getElementById('examPassingScoreInput').value = '';
+    renderEntryTestCategories(getDefaultCategoriesForMode(preset, inputMode), inputMode, getSelectedModalStrictPassRule());
     syncModalPassingScoreField('category');
-    updateEntryTestCategoryTotals();
 }
 
 function handleCategoryInputModeChange(newInputMode) {
@@ -7997,11 +8042,11 @@ function handleCategoryInputModeChange(newInputMode) {
     const isStrict = getSelectedModalStrictPassRule();
     const preserved = readPreservedModalCategoryRows();
     renderEntryTestCategories(
-        preserved.length > 0 ? preserved : getDefaultCategoriesForMode('questions', normalizedMode),
+        preserved.length > 0 ? preserved : getDefaultCategoriesForMode(getModalCategoryPreset(), normalizedMode),
         normalizedMode,
         isStrict
     );
-    updateCategoryConfigHintUI();
+    syncCategoryPresetUI();
     syncModalPassingScoreField('category');
 }
 
@@ -8024,12 +8069,12 @@ function updateExamModalModeUI(mode) {
         const container = document.getElementById('entryTestCategoriesContainer');
         if (container && container.querySelectorAll('[data-entry-test-category]').length === 0) {
             renderEntryTestCategories(
-                getDefaultCategoriesForMode('questions', getSelectedModalCategoryInputMode()),
+                getDefaultCategoriesForMode(getModalCategoryPreset(), getSelectedModalCategoryInputMode()),
                 getSelectedModalCategoryInputMode(),
                 getSelectedModalStrictPassRule()
             );
         }
-        updateCategoryConfigHintUI();
+        syncCategoryPresetUI();
         updateEntryTestCategoryTotals();
     }
     if (isQuestions) updateExamMinCorrectPreview();
@@ -8197,15 +8242,16 @@ function openCreateExamModal() {
     document.getElementById('examTitleInput').value = '';
     document.getElementById('examQuestionCountInput').value = 44;
     const minCorrectInput = document.getElementById('examMinCorrectInput');
-    if (minCorrectInput) minCorrectInput.value = 33;
-    document.getElementById('examPassingScoreInput').value = 75;
+    if (minCorrectInput) minCorrectInput.value = '';
+    document.getElementById('examPassingScoreInput').value = '';
     const defaultModeRadio = document.querySelector('input[name="examScoringMode"][value="questions"]');
     if (defaultModeRadio) defaultModeRadio.checked = true;
     const defaultCatInputRadio = document.querySelector('input[name="categoryInputMode"][value="questions"]');
     if (defaultCatInputRadio) defaultCatInputRadio.checked = true;
-    const strictToggle = document.getElementById('categoryStrictPassToggle');
-    if (strictToggle) strictToggle.checked = false;
-    renderEntryTestCategories(getDefaultCategoriesForMode('questions', 'questions'), 'questions', false);
+    const preset = document.getElementById('examCategoryPreset');
+    preset.value = 'entryTest';
+    preset.dataset.legacyStrict = '';
+    renderEntryTestCategories(getDefaultCategoriesForMode('entryTest', 'questions'), 'questions', true);
     updateExamModalModeUI('questions');
 
     const knownBatches = getAllKnownBatches();
@@ -8216,10 +8262,6 @@ function openCreateExamModal() {
     const defaultBatches = defaultBatch ? [defaultBatch] : [];
     const defaultUnits = defaultBatch ? getUnitsForBatch(defaultBatch) : getAllKnownUnits();
     renderExamScopeSelectors(defaultBatches, defaultUnits);
-    if (isBatch1OnlyScope(defaultBatches)) {
-        if (minCorrectInput) minCorrectInput.value = '';
-        document.getElementById('examPassingScoreInput').value = '';
-    }
     syncExamBatch1OptionalPassingUI(false);
 
     const modal = document.getElementById('examModal');
@@ -8253,10 +8295,11 @@ function openEditExamModal() {
     const catInputRadio = document.querySelector(`input[name="categoryInputMode"][value="${catInputMode}"]`);
     if (catInputRadio) catInputRadio.checked = true;
     const isStrict = isCategoryScoringMode(mode) ? isStrictCategoryPass(exam) : false;
-    const strictToggle = document.getElementById('categoryStrictPassToggle');
-    if (strictToggle) strictToggle.checked = isStrict;
+    const preset = document.getElementById('examCategoryPreset');
+    preset.value = isCategoryScoringMode(mode) ? mode : 'entryTest';
+    preset.dataset.legacyStrict = String(isStrict);
     renderEntryTestCategories(
-        isCategoryScoringMode(mode) ? exam.categories : getDefaultCategoriesForMode('questions', catInputMode),
+        isCategoryScoringMode(mode) ? exam.categories : getDefaultCategoriesForMode(getModalCategoryPreset(), catInputMode),
         catInputMode,
         isStrict
     );
