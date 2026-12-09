@@ -5077,6 +5077,29 @@ function resolveParticipantForScoreRow(lookup, nrpVal, nameVal, rowNum) {
     return { participant: null, reason: `Full Name "${nameVal}" not found` };
 }
 
+function getActiveExamImportCategories(headers, exam) {
+    if (!exam || !isCategoryScoringMode(getExamScoringMode(exam))) return [];
+
+    const aliases = {
+        elektronika_rf: 'electronics_rf',
+        linux_diagnostik: 'linux_diagnostics'
+    };
+    const categoryKey = name => {
+        const key = normalizeScoreHeaderKey(name);
+        return Object.hasOwn(aliases, key) ? aliases[key] : key;
+    };
+    const keys = headers.map(categoryKey);
+    const inputMode = getCategoryInputMode(exam);
+    const categories = (exam.categories || []).map((category, index) => {
+        const key = categoryKey(formatCategoryName(category.name));
+        const columnIndex = key ? keys.indexOf(key) : -1;
+        const uniqueColumn = columnIndex !== -1 && keys.lastIndexOf(key) === columnIndex;
+        return { ...category, inputMode, order: index + 1, columnIndex: uniqueColumn ? columnIndex : -1 };
+    });
+    const columns = new Set(categories.map(category => category.columnIndex));
+    return !columns.has(-1) && columns.size === categories.length ? categories : [];
+}
+
 function parseEntryTestScoreImport(aoa, worksheet, participants, activeExam = null, options = {}) {
     let headerRowIdx = -1;
     let nrpIdx = -1;
@@ -5089,7 +5112,10 @@ function parseEntryTestScoreImport(aoa, worksheet, participants, activeExam = nu
         const candidateNrpIdx = nrpAliases.map(alias => keys.indexOf(alias)).find(index => index !== -1);
         const candidateNameIdx = SCORE_NAME_HEADER_ALIASES.map(alias => keys.indexOf(alias)).find(index => index !== -1);
         if (candidateNrpIdx === undefined && candidateNameIdx === undefined) continue;
-        const candidateCategories = getEntryTestImportCategories(row);
+        const templateCategories = getEntryTestImportCategories(row);
+        const candidateCategories = templateCategories.length
+            ? templateCategories
+            : getActiveExamImportCategories(row, activeExam);
         if (candidateCategories.length) {
             headerRowIdx = rowIndex;
             nrpIdx = candidateNrpIdx === undefined ? -1 : candidateNrpIdx;
@@ -5099,7 +5125,7 @@ function parseEntryTestScoreImport(aoa, worksheet, participants, activeExam = nu
         }
     }
     if (headerRowIdx === -1) {
-        throw new Error('Multi-Category import requires a Personnel ID or Full Name column and category columns from the Multi-Category template.');
+        throw new Error('Multi-Category import requires a Personnel ID or Full Name column and all category columns on the first sheet. Use the downloaded template, or select the active exam as the import target to use its category names as headers.');
     }
     if (categories.length === 0 || categories.length > 500) {
         throw new Error('Multi-Category import must contain between 1 and 500 category columns.');
