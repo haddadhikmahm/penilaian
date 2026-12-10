@@ -2994,6 +2994,7 @@ function updateGradingKpiStrip(exam, preFilteredParticipants = null) {
     const filtered = Array.isArray(preFilteredParticipants)
         ? preFilteredParticipants
         : getFilteredGradingParticipants(exam);
+    const isEnglish = getExamScoringMode(exam) === 'englishTest';
     const total = filtered.length;
     let graded = 0;
     let passed = 0;
@@ -3005,8 +3006,8 @@ function updateGradingKpiStrip(exam, preFilteredParticipants = null) {
         if (res.isGraded) {
             graded++;
             sum += res.finalScore;
-            if (res.isPassed) passed++;
-            else failed++;
+            if (!isEnglish && res.isPassed === true) passed++;
+            if (!isEnglish && res.isPassed === false) failed++;
         }
     });
 
@@ -3015,7 +3016,7 @@ function updateGradingKpiStrip(exam, preFilteredParticipants = null) {
     setGradingKpiMetrics({
         total,
         graded,
-        gradedHtml: graded > 0
+        gradedHtml: graded > 0 || isEnglish
             ? `<span class="text-emerald-600 font-semibold">${passed} Passed</span> • <span class="text-rose-600 font-semibold">${failed} Failed</span>`
             : '0% completed',
         pending,
