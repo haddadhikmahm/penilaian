@@ -326,18 +326,21 @@ function createHandler(store = blobStore, routerOptions = {}) {
                     store.readExamsState({}),
                     store.readParticipantsData(PARTICIPANTS_SEED_PATH)
                 ]);
+                const publicExamsEtag = `public-v2:${examsResult.etag}`;
                 const pRevStr = String(examsResult.state.participantsRevision ?? participantsData.participantsRevision ?? '');
-                if (clientEtag && clientEtag === examsResult.etag && (!clientPRev || clientPRev === pRevStr)) {
+                if (clientEtag === publicExamsEtag && (!clientPRev || clientPRev === pRevStr)) {
                     return sendJson(res, 200, {
                         changed: false,
-                        examsEtag: examsResult.etag,
+                        examsEtag: publicExamsEtag,
                         participantsRevision: examsResult.state.participantsRevision
                     });
                 }
-                const publicExams = (examsResult.state.exams || []).map(ex => {
-                    const { folderName: _f, reportFileName: _r, ...rest } = ex;
-                    return rest;
-                });
+                const publicExams = (examsResult.state.exams || [])
+                    .filter(exam => exam.scoringMode !== 'entryTest' &&
+                        !(['category', 'finalTest'].includes(exam.scoringMode) && exam.requireAllCategoriesPass))
+                    .map(({ folderName, reportFileName, ...exam }) => exam);
+                const allGrades = examsResult.state.grades || {};
+                const publicGrades = Object.fromEntries(publicExams.map(exam => [exam.id, allGrades[exam.id] || {}]));
                 const publicParticipants = (participantsData.participants || []).map(p => ({
                     id: p.id,
                     nrp: p.nrp,
@@ -351,9 +354,9 @@ function createHandler(store = blobStore, routerOptions = {}) {
                     changed: true,
                     batches: examsResult.state.batches || [],
                     exams: publicExams,
-                    grades: examsResult.state.grades || {},
+                    grades: publicGrades,
                     participants: publicParticipants,
-                    examsEtag: examsResult.etag,
+                    examsEtag: publicExamsEtag,
                     participantsRevision: examsResult.state.participantsRevision
                 });
             } catch (err) {

@@ -567,19 +567,6 @@ function getCategoryScoreNote(exam, scores, finalScore) {
         </div>`;
     }
 
-    function renderPassBadgeHtml(status) {
-        if (status === 'Passed') {
-            return '<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-phosphor-500/15 text-phosphor-400 border border-phosphor-400/35">Passed</span>';
-        }
-        if (status === 'Failed') {
-            return '<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/15 text-rose-300 border border-rose-400/35">Failed</span>';
-        }
-        if (status === 'Graded') {
-            return '<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-radar-500/15 text-radar-300 border border-radar-400/35">Graded</span>';
-        }
-        return '<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-white/10 text-slate-300 border border-white/15">Pending</span>';
-    }
-
     function setSelectDisabled(el, disabled, title = '') {
         if (!el) return;
         el.disabled = Boolean(disabled);
@@ -928,12 +915,11 @@ function getCategoryScoreNote(exam, scores, finalScore) {
                         ${escapeHtml(getInitials(item.name))}
                     </div>
                     <div class="min-w-0">
-                        <div class="text-xs font-bold text-white truncate">${escapeHtml(item.name)}</div>
-                        <div class="text-[11px] font-mono text-slate-400 truncate mt-0.5">${escapeHtml(metaParts.join(' • ') || item.nrp || '-')}</div>
+                        <div class="text-xs font-bold text-white [overflow-wrap:anywhere]">${escapeHtml(item.name)}</div>
+                        <div class="text-[11px] font-mono text-slate-400 [overflow-wrap:anywhere] mt-0.5">${escapeHtml(metaParts.join(' • ') || item.nrp || '-')}</div>
                         <div class="flex items-center gap-2 mt-1">
                             <span class="text-[11px] font-mono font-bold ${scoreColor}">${item.isGraded || showPartial ? item.finalScore : '—'}</span>
                             <span class="text-[10px] font-mono text-slate-500">${escapeHtml(item.detailText)}</span>
-                            ${renderPassBadgeHtml(item.status)}
                         </div>
                         ${item.scoreNote ? `<div class="mt-1 text-[10px] text-slate-300">${escapeHtml(item.scoreNote)}</div>` : ''}${failedCatHtml}
                     </div>
@@ -996,15 +982,14 @@ function getCategoryScoreNote(exam, scores, finalScore) {
 
         let breakdownHtml = '';
         if (isOverall && Array.isArray(item.perExamResults) && item.perExamResults.length > 0) {
-            breakdownHtml = `<div class="mt-4 pt-4 border-t border-radar-400/15 text-left space-y-2 max-h-48 overflow-y-auto pr-1">
-                <div class="text-[10px] font-mono font-bold uppercase tracking-wider text-radar-300/80">Exam Breakdown</div>
+            breakdownHtml = `<div class="mt-4 pt-4 border-t border-radar-400/15 grid gap-2 text-left sm:grid-cols-2">
+                <div class="text-[10px] font-mono font-bold uppercase tracking-wider text-radar-300/80 sm:col-span-2">Exam Breakdown</div>
                 ${item.perExamResults.map(({ exam, res }) => {
                     const cls = !res.isGraded ? 'text-slate-400' : (res.isPassed === true ? 'text-phosphor-400' : (res.isPassed === false ? 'text-rose-400' : 'text-radar-300'));
                     return `<div class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-airspace-950/70 border border-radar-400/15 text-xs">
-                        <span class="font-semibold text-slate-200 truncate">${escapeHtml(exam.title)}</span>
+                        <span class="font-semibold text-slate-200 [overflow-wrap:anywhere]">${escapeHtml(exam.title)}</span>
                         <div class="flex items-center gap-2 shrink-0">
                             <span class="font-mono font-bold ${cls}">${res.isGraded ? res.finalScore : '—'}</span>
-                            ${renderPassBadgeHtml(res.status)}
                         </div>
                     </div>`;
                 }).join('')}
@@ -1012,9 +997,8 @@ function getCategoryScoreNote(exam, scores, finalScore) {
         } else if (isCategoryExam && Array.isArray(selectedExam.categories) && selectedExam.categories.length > 0) {
             const counts = item.categoryCorrectCounts || {};
             const isCatDirect = getCategoryInputMode(selectedExam) === 'direct';
-            const isStrict = isStrictCategoryPass(selectedExam);
-            breakdownHtml = `<div class="mt-4 pt-4 border-t border-radar-400/15 text-left space-y-2 max-h-48 overflow-y-auto pr-1">
-                <div class="text-[10px] font-mono font-bold uppercase tracking-wider text-radar-300/80">Category Breakdown</div>
+            breakdownHtml = `<div class="mt-4 pt-4 border-t border-radar-400/15 grid gap-2 text-left sm:grid-cols-2">
+                <div class="text-[10px] font-mono font-bold uppercase tracking-wider text-radar-300/80 sm:col-span-2">Category Breakdown</div>
                 ${selectedExam.categories.map(cat => {
                     const val = counts[cat.id];
                     const hasVal = val !== null && val !== undefined;
@@ -1022,18 +1006,14 @@ function getCategoryScoreNote(exam, scores, finalScore) {
                         ? parseFloat(cat.passingScore)
                         : cat.minCorrect;
                     const catPassed = hasVal && val >= threshold;
-                    const catStatus = !hasVal ? 'Pending' : (!Number.isFinite(threshold) ? 'Graded' : (catPassed ? 'Passed' : 'Failed'));
                     const cls = !hasVal || !Number.isFinite(threshold) ? 'text-slate-400' : (catPassed ? 'text-phosphor-400' : 'text-rose-400');
-                    const minHint = isCatDirect ? (Number.isFinite(threshold) ? `Passing: ${threshold}` : '') : `Min: ${cat.minCorrect}/${cat.totalQuestions}`;
                     const valLabel = hasVal ? (isCatDirect ? String(val) : `${val}/${cat.totalQuestions}`) : '—';
                     return `<div class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-airspace-950/70 border border-radar-400/15 text-xs">
                         <div class="min-w-0">
-                            <div class="font-semibold text-slate-200 truncate">${escapeHtml(formatCategoryName(cat.name))}</div>
-                            <div class="text-[10px] font-mono text-slate-400">${minHint}</div>
+                            <div class="font-semibold text-slate-200 [overflow-wrap:anywhere]">${escapeHtml(formatCategoryName(cat.name))}</div>
                         </div>
                         <div class="flex items-center gap-2 shrink-0">
                             <span class="font-mono font-bold ${cls}">${valLabel}</span>
-                            ${isStrict ? renderPassBadgeHtml(catStatus) : ''}
                         </div>
                     </div>`;
                 }).join('')}
@@ -1060,14 +1040,6 @@ function getCategoryScoreNote(exam, scores, finalScore) {
                     <div class="text-[10px] font-mono uppercase tracking-wider text-slate-400">Score</div>
                     <div class="text-2xl font-extrabold font-mono ${scoreColor}">${item.isGraded || showPartial ? item.finalScore : '—'}</div>
                 </div>
-                <div class="h-8 w-px bg-radar-400/20"></div>
-                <div>
-                    <div class="text-[10px] font-mono uppercase tracking-wider text-slate-400">Passing / Status</div>
-                    <div class="flex items-center gap-1.5 mt-1">
-                        <span class="font-mono text-xs font-bold text-slate-200">${item.passingScore !== null && item.passingScore !== undefined ? item.passingScore : '—'}</span>
-                        ${renderPassBadgeHtml(item.status)}
-                    </div>
-                </div>
             </div>
             ${breakdownHtml}
             <button type="button" onclick="window.__closeParticipantDetail()" class="mt-5 w-full py-2.5 rounded-xl bg-gradient-to-r from-radar-600 to-cyan-500 hover:brightness-110 text-white text-xs font-bold tracking-wider uppercase transition cursor-pointer shadow-lg shadow-radar-500/20">
@@ -1088,7 +1060,7 @@ function getCategoryScoreNote(exam, scores, finalScore) {
         const isCategoryMode = Boolean(!isOverallMode && selectedExam && isCategoryScoringMode(getExamScoringMode(selectedExam)));
         const isEnglish = getExamScoringMode(selectedExam) === 'englishTest';
         const englishCategories = isEnglish ? (selectedExam.categories || []) : [];
-        const colSpan = isEnglish ? 8 + englishCategories.length : (isDirectMode ? 9 : 10);
+        const colSpan = 7 + (isEnglish ? englishCategories.length : (isDirectMode ? 0 : 1));
 
         const tableTitle = document.getElementById('publicTableTitle');
         if (tableTitle) tableTitle.textContent = isOverallMode ? 'Overall Leaderboard' : `Leaderboard — ${selectedExam?.title || ''}`;
@@ -1098,25 +1070,18 @@ function getCategoryScoreNote(exam, scores, finalScore) {
             const middleCol = isOverallMode ? 'Exams Graded' : 'Correct';
             thead.innerHTML = `<tr>
                 <th class="py-3 px-4 w-16 text-center">Rank</th>
-                <th class="py-3 px-4 min-w-[140px]">Personnel ID</th>
-                <th class="py-3 px-4 min-w-[100px]">Military Rank</th>
-                <th class="py-3 px-4 min-w-[180px]">Full Name</th>
-                <th class="py-3 px-4 min-w-[100px]">Batch</th>
-                <th class="py-3 px-4 min-w-[130px]">Unit</th>
+                <th class="py-3 px-3 w-[15%]">Personnel ID</th>
+                <th class="py-3 px-3 w-[11%]">Military Rank</th>
+                <th class="py-3 px-3 w-[20%]">Full Name</th>
+                <th class="py-3 px-3 w-[11%]">Batch</th>
+                <th class="py-3 px-3 w-[16%]">Unit</th>
                 ${isEnglish
                     ? englishCategories.map(category => `<th class="py-3 px-4 text-center">${escapeHtml(category.name)}</th>`).join('')
-                    : `<th class="py-3 px-2 text-left min-w-[110px] whitespace-nowrap">Passing Score</th>${isDirectMode ? '' : `<th class="py-3 px-4 text-center">${middleCol}</th>`}` }
+                    : (isDirectMode ? '' : `<th class="py-3 px-4 text-center">${middleCol}</th>`) }
                 <th class="py-3 px-4 text-right">${isOverallMode ? 'Average' : (isEnglish ? 'Total L & R' : 'Final Score')}</th>
-                <th class="py-3 px-4 text-center">Status</th>
             </tr>`;
         }
 
-        const avgEl = document.getElementById('statAvgScore');
-        const avgPassingEl = document.getElementById('statAvgPassingNote');
-        const passedEl = document.getElementById('statPassedCount');
-        const passedRateEl = document.getElementById('statPassedRate');
-        const failedEl = document.getElementById('statFailedCount');
-        const failedRateEl = document.getElementById('statFailedRate');
         const tbody = document.getElementById('rankingTableBody');
         const mobileList = document.getElementById('rankingMobileList');
         const countBadge = document.getElementById('publicRowCountBadge');
@@ -1129,12 +1094,6 @@ function getCategoryScoreNote(exam, scores, finalScore) {
 
         if (state.exams.length === 0 || (!isOverallMode && !selectedExam)) {
             state.lastRenderedItems = [];
-            avgEl.textContent = '0.00';
-            avgPassingEl.textContent = 'Passing: -';
-            passedEl.textContent = '0';
-            passedRateEl.textContent = '0%';
-            failedEl.textContent = '0';
-            failedRateEl.textContent = '0%';
             renderOlympicPodium([]);
             if (countBadge) countBadge.textContent = '0 personnel';
             tbody.innerHTML = `<tr><td colspan="${colSpan}" class="py-12 text-center text-xs sm:text-sm text-slate-400">No exam data available.</td></tr>`;
@@ -1172,37 +1131,6 @@ function getCategoryScoreNote(exam, scores, finalScore) {
         if (countBadge) countBadge.textContent = `${filtered.length} personnel`;
 
         const gradedList = filtered.filter(r => r.isGraded);
-        const passFailList = gradedList.filter(r => r.isPassed !== null);
-        const passedCount = passFailList.filter(r => r.isPassed === true).length;
-        const failedCount = passFailList.filter(r => r.isPassed === false).length;
-        const passPct = passFailList.length > 0 ? Math.round((passedCount / passFailList.length) * 100) : 0;
-        const failPct = passFailList.length > 0 ? 100 - passPct : 0;
-
-        passedEl.textContent = passedCount;
-        passedRateEl.textContent = `${passPct}% passed`;
-        failedEl.textContent = failedCount;
-        failedRateEl.textContent = `${failPct}% failed`;
-
-        if (isOverallMode) {
-            const examsWithPass = state.exams.filter(ex => getExamPassingScore(ex) !== null);
-            if (examsWithPass.length > 0) {
-                const avgKkm = formatCleanNumber(examsWithPass.reduce((s, ex) => s + getExamPassingScore(ex), 0) / examsWithPass.length);
-                avgPassingEl.textContent = `Avg Passing: ${avgKkm}`;
-            } else {
-                avgPassingEl.textContent = 'No Passing Score';
-            }
-        } else {
-            const examPass = getExamPassingScore(selectedExam);
-            avgPassingEl.textContent = examPass !== null ? `Passing: ${examPass}` : 'No Passing Score';
-        }
-
-        if (gradedList.length === 0) {
-            avgEl.textContent = '0.00';
-        } else {
-            const avg = gradedList.reduce((s, g) => s + g.finalScore, 0) / gradedList.length;
-            avgEl.textContent = avg.toFixed(2);
-        }
-
         renderOlympicPodium(gradedList);
 
         if (filtered.length === 0) {
@@ -1229,16 +1157,15 @@ function getCategoryScoreNote(exam, scores, finalScore) {
                 : '';
             return `<tr onclick="window.__openParticipantDetail('${escapeHtml(item.id)}')" style="animation-delay:${delayMs}ms" class="animate-row hover:bg-radar-500/10 transition cursor-pointer ${!item.isGraded && !showPartial ? 'opacity-55' : ''}">
                 <td class="py-2.5 px-4 text-center">${renderLaurelBadgeSvg(item.rankNumber, 'w-8 h-8')}</td>
-                <td class="py-3 px-4 font-mono tabular-nums text-xs font-medium text-slate-300 whitespace-nowrap">${escapeHtml(item.nrp || '-')}</td>
-                <td class="py-3 px-4 text-xs whitespace-nowrap">${item.rank ? `<span class="inline-flex items-center px-2 py-0.5 rounded-md bg-radar-500/15 text-radar-300 border border-radar-400/30 font-semibold">${escapeHtml(item.rank)}</span>` : '<span class="text-slate-500">-</span>'}</td>
+                <td class="py-3 px-4 font-mono tabular-nums text-xs font-medium text-slate-300 [overflow-wrap:anywhere]">${escapeHtml(item.nrp || '-')}</td>
+                <td class="py-3 px-4 text-xs">${item.rank ? `<span class="inline-flex items-center px-2 py-0.5 rounded-md bg-radar-500/15 text-radar-300 border border-radar-400/30 font-semibold">${escapeHtml(item.rank)}</span>` : '<span class="text-slate-500">-</span>'}</td>
                 <td class="py-3 px-4 font-semibold text-white leading-snug">${escapeHtml(item.name)}</td>
-                <td class="py-3 px-4 text-xs font-medium whitespace-nowrap">${pBatch ? `<span class="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold bg-amber-400/10 text-amber-200 border border-amber-400/25">${escapeHtml(formatBatchLabel(pBatch))}</span>` : '<span class="text-slate-500">-</span>'}</td>
-                <td class="py-3 px-4 text-xs font-medium whitespace-nowrap">${item.unit ? `<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-airspace-950/75 text-radar-300 border border-radar-400/25">${escapeHtml(item.unit)}</span>` : '<span class="text-slate-500">-</span>'}</td>
+                <td class="py-3 px-4 text-xs font-medium">${pBatch ? `<span class="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold bg-amber-400/10 text-amber-200 border border-amber-400/25">${escapeHtml(formatBatchLabel(pBatch))}</span>` : '<span class="text-slate-500">-</span>'}</td>
+                <td class="py-3 px-4 text-xs font-medium">${item.unit ? `<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-medium [overflow-wrap:anywhere] bg-airspace-950/75 text-radar-300 border border-radar-400/25">${escapeHtml(item.unit)}</span>` : '<span class="text-slate-500">-</span>'}</td>
                 ${isEnglish
                     ? englishCategories.map(category => `<td class="py-3 px-4 text-center font-mono text-xs text-slate-300">${item.categoryCorrectCounts?.[category.id] ?? '&mdash;'}</td>`).join('')
-                    : `<td class="py-3 px-2 font-mono text-xs font-semibold text-slate-300 text-left">${item.passingScore ?? '&mdash;'}</td>${isDirectMode ? '' : `<td class="py-3 px-4 font-mono text-xs font-semibold text-slate-300 text-center">${item.detailText}</td>`}` }
-                <td class="py-3 px-4 text-right font-mono tabular-nums font-bold ${!item.isGraded ? (showPartial ? 'text-radar-300' : 'text-slate-500') : (item.isPassed === true ? 'text-phosphor-400' : (item.isPassed === false ? 'text-rose-400' : 'text-radar-300'))}">${item.isGraded || showPartial ? item.finalScore : '—'}</td>
-                <td class="py-3 px-4 text-center">${renderPassBadgeHtml(item.status)}${item.scoreNote ? `<div class="mt-1 text-[10px] text-slate-300">${escapeHtml(item.scoreNote)}</div>` : ''}${failedCatHtml}</td>
+                    : (isDirectMode ? '' : `<td class="py-3 px-4 font-mono text-xs font-semibold text-slate-300 text-center">${item.detailText}</td>`) }
+                <td class="py-3 px-4 text-right font-mono tabular-nums font-bold ${!item.isGraded ? (showPartial ? 'text-radar-300' : 'text-slate-500') : (item.isPassed === true ? 'text-phosphor-400' : (item.isPassed === false ? 'text-rose-400' : 'text-radar-300'))}">${item.isGraded || showPartial ? item.finalScore : '—'}${item.scoreNote ? `<div class="mt-1 text-[10px] text-slate-300">${escapeHtml(item.scoreNote)}</div>` : ''}${failedCatHtml}</td>
             </tr>`;
         }).join('');
 
@@ -1262,8 +1189,9 @@ function getCategoryScoreNote(exam, scores, finalScore) {
             }
 
             state.batches = Array.isArray(data.batches) ? data.batches : [];
-            state.exams = Array.isArray(data.exams) ? data.exams : [];
-            state.grades = data.grades && typeof data.grades === 'object' ? data.grades : {};
+            state.exams = Array.isArray(data.exams) ? data.exams.filter(exam => !isStrictCategoryPass(exam)) : [];
+            const grades = data.grades || {};
+            state.grades = Object.fromEntries(state.exams.map(exam => [exam.id, grades[exam.id] || {}]));
             state.participants = Array.isArray(data.participants) ? data.participants : [];
             state.examsEtag = String(data.examsEtag || '');
             state.participantsRevision = String(data.participantsRevision || '');

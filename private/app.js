@@ -6511,14 +6511,33 @@ function prepareReportSheetLayout(spec) {
 /**
  * Packages a single- or multi-sheet styled .xlsx report via fflate, falling back to SheetJS if fflate is unavailable.
  */
-function buildStyledReportWorkbookBytes(specsInput) {
+function buildStyledReportWorkbookBytes(specsInput, { snapshot = false } = {}) {
     const rawSpecs = (Array.isArray(specsInput) ? specsInput : [specsInput]).filter(Boolean);
     const usedSheetNames = new Set();
-    const sheetSpecs = rawSpecs.map(spec => ({
-        spec,
-        safeSheetName: allocateExcelSheetName(spec.sheetName || 'Report', usedSheetNames),
-        layout: prepareReportSheetLayout(spec)
-    }));
+    const sheetSpecs = rawSpecs.map(rawSpec => {
+        let spec = rawSpec;
+        if (snapshot) {
+            const visibleColumns = rawSpec.tableColumns.flatMap((column, index) =>
+                ['Passing Score', 'Status'].includes(column.title) ? [] : [index]);
+            spec = {
+                ...rawSpec,
+                tableColumns: visibleColumns.map(index => rawSpec.tableColumns[index]),
+                dataRows: rawSpec.dataRows.map(row => visibleColumns.map(index => row[index]))
+            };
+        }
+        return {
+            spec,
+            safeSheetName: allocateExcelSheetName(spec.sheetName || 'Report', usedSheetNames),
+            layout: prepareReportSheetLayout(spec)
+        };
+    });
+    if (snapshot) {
+        for (const { layout } of sheetSpecs) {
+            for (const row of layout.rows) {
+                row.cells = row.cells.map(cell => cell?.formula ? { ...cell, formula: undefined } : cell);
+            }
+        }
+    }
 
     const fflateApi = (typeof fflate !== 'undefined' && fflate && typeof fflate.zipSync === 'function')
         ? fflate
@@ -7170,7 +7189,7 @@ async function exportOverallResultsToExcel() {
         ? 'Overall_Assessment_Report.xlsx'
         : `Overall_Assessment_Report_${slugParts.join('_')}.xlsx`;
 
-    const excelData = buildStyledReportWorkbookBytes([overallSheetSpec, ...perExamSheetSpecs]);
+    const excelData = buildStyledReportWorkbookBytes([overallSheetSpec, ...perExamSheetSpecs], { snapshot: true });
     downloadWorkbookBytes(excelData, fileName);
     showToast(`Excel report ${fileName} downloaded.`, 'success');
 }
@@ -7208,7 +7227,7 @@ async function exportResultsToExcel(targetExamId, silent = false) {
         ? `${examSlug}_Assessment_Report.xlsx`
         : `${examSlug}_${slugParts.join('_')}_Assessment_Report.xlsx`;
 
-    const excelData = buildStyledReportWorkbookBytes(examSheetSpec);
+    const excelData = buildStyledReportWorkbookBytes(examSheetSpec, { snapshot: !silent });
     const excelBlob = new Blob([excelData], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
 
     if (usesLocalWorkbookServer()) {
