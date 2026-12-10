@@ -968,6 +968,7 @@ function getCategoryScoreNote(exam, scores, finalScore) {
         const modal = document.getElementById('participantDetailModal');
         const body = document.getElementById('participantDetailBody');
         if (!modal || !body) return;
+        modal.dataset.rank = String(item.rankNumber ?? '');
 
         const pBatch = getParticipantBatch(item);
         const subMeta = [item.rank, item.nrp, pBatch ? formatBatchLabel(pBatch) : '', item.unit].filter(Boolean).join(' • ');
@@ -1024,10 +1025,10 @@ function getCategoryScoreNote(exam, scores, finalScore) {
             <div class="text-[10px] font-mono font-bold uppercase tracking-[0.18em] text-radar-300/85 mb-1">
                 INDONESIAN AIR FORCE RADAR UNIT • PERSONNEL TELEMETRY
             </div>
-            <div class="font-display text-sm font-bold uppercase tracking-widest text-amber-300 mb-3">
+            <div class="participant-detail-accent font-display text-sm font-bold uppercase tracking-widest mb-3">
                 ${item.rankNumber ? `Rank ${item.rankNumber}` : 'Not Graded'}
             </div>
-            <div class="w-16 h-16 mx-auto rounded-full bg-gradient-to-br from-radar-500 to-cyan-400 text-airspace-950 flex items-center justify-center text-xl font-extrabold ring-4 ring-radar-400/30 shadow-[0_0_24px_rgba(56,189,248,0.3)] mb-3">
+            <div class="participant-detail-fill w-16 h-16 mx-auto rounded-full flex items-center justify-center text-xl font-extrabold mb-3">
                 ${escapeHtml(getInitials(item.name))}
             </div>
             <div class="flex justify-center mb-2">
@@ -1035,14 +1036,14 @@ function getCategoryScoreNote(exam, scores, finalScore) {
             </div>
             <h3 class="text-base font-extrabold text-white leading-snug">${escapeHtml(item.name)}</h3>
             <p class="text-xs font-mono text-slate-300/80 mt-1">${escapeHtml(subMeta || '-')}</p>
-            <div class="mt-4 p-3.5 rounded-2xl bg-airspace-950/75 border border-radar-400/20 flex items-center justify-around">
+            <div class="participant-detail-border mt-4 p-3.5 rounded-2xl bg-airspace-950/75 border flex items-center justify-around">
                 <div>
                     <div class="text-[10px] font-mono uppercase tracking-wider text-slate-400">Score</div>
                     <div class="text-2xl font-extrabold font-mono ${scoreColor}">${item.isGraded || showPartial ? item.finalScore : '—'}</div>
                 </div>
             </div>
             ${breakdownHtml}
-            <button type="button" onclick="window.__closeParticipantDetail()" class="mt-5 w-full py-2.5 rounded-xl bg-gradient-to-r from-radar-600 to-cyan-500 hover:brightness-110 text-white text-xs font-bold tracking-wider uppercase transition cursor-pointer shadow-lg shadow-radar-500/20">
+            <button type="button" onclick="window.__closeParticipantDetail()" class="participant-detail-fill mt-5 w-full py-2.5 rounded-xl hover:brightness-110 text-xs font-bold tracking-wider uppercase transition cursor-pointer">
                 Close
             </button>
         `;
@@ -1276,7 +1277,26 @@ function getCategoryScoreNote(exam, scores, finalScore) {
         if (mobileSearch) mobileSearch.value = '';
     };
 
+    function randomizeRadarContact(contact) {
+        const azimuth = Math.random() * 2 * Math.PI;
+        const exitAzimuth = azimuth + Math.PI + (Math.random() - .5) * 1.4;
+        const pointOnScope = angle => [300 + 244 * Math.cos(angle), 300 + 244 * Math.sin(angle)];
+        const [startX, startY] = pointOnScope(azimuth);
+        const [endX, endY] = pointOnScope(exitAzimuth);
+        const heading = Math.atan2(endY - startY, endX - startX) * 180 / Math.PI;
+
+        contact.style.setProperty('--start', `${startX}px, ${startY}px`);
+        contact.style.setProperty('--end', `${endX}px, ${endY}px`);
+        contact.querySelector('.radar-contact-trail')?.setAttribute('transform', `rotate(${heading})`);
+    }
+
     document.addEventListener('DOMContentLoaded', () => {
+        document.querySelectorAll('.radar-contact').forEach(contact => {
+            randomizeRadarContact(contact);
+            contact.addEventListener('animationiteration', event => {
+                if (event.target === contact) randomizeRadarContact(contact);
+            });
+        });
         lucide.createIcons();
         refreshPublicLeaderboard(true);
         setInterval(() => {

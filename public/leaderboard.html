@@ -52,6 +52,27 @@
                 linear-gradient(180deg, #040914 0%, #071124 55%, #040914 100%);
         }
 
+        .command-room-backdrop {
+            background:
+                radial-gradient(ellipse at 7% 47%, rgb(127 29 29 / .27), transparent 43%),
+                radial-gradient(ellipse at 94% 15%, rgb(185 28 28 / .18), transparent 32%),
+                radial-gradient(ellipse at 52% 34%, rgb(15 48 53 / .45), transparent 55%),
+                linear-gradient(160deg, #0e111a, #03060e 72%);
+        }
+        .command-room-vignette {
+            background:
+                repeating-linear-gradient(0deg, transparent 0 4px, rgb(0 0 0 / .16) 4px 5px),
+                radial-gradient(ellipse at 50% 34%, transparent 42%, rgb(0 0 0 / .54) 100%);
+        }
+        .command-room-edge {
+            background: linear-gradient(90deg, transparent, rgb(248 113 113 / .6) 13%, transparent 30% 70%, rgb(248 113 113 / .6) 87%, transparent);
+            box-shadow: 0 0 18px rgb(185 28 28 / .23);
+        }
+        .radar-bearing-ticks {
+            background: repeating-conic-gradient(rgb(112 215 194 / .55) 0deg .45deg, transparent .45deg 10deg);
+            mask-image: radial-gradient(closest-side, transparent 94%, black 95% 97%, transparent 98%);
+        }
+
         /* Tactical Radar Coordinate Grid */
         .radar-grid-bg {
             background-image:
@@ -72,13 +93,12 @@
         .radar-sweep-cone {
             background: conic-gradient(
                 from 0deg,
-                rgba(16, 185, 129, 0.34) 0deg,
-                rgba(56, 189, 248, 0.22) 22deg,
-                rgba(56, 189, 248, 0.05) 55deg,
-                transparent 82deg,
-                transparent 360deg
+                transparent 0deg 296deg,
+                rgb(52 211 153 / .08) 326deg,
+                rgb(52 211 153 / .32) 358.8deg,
+                rgb(167 243 208 / .8) 359.4deg 360deg
             );
-            animation: radarSweep 9s linear infinite;
+            animation: radarSweep 12s linear infinite;
             will-change: transform;
         }
         .radar-sweep-cone-fast {
@@ -95,16 +115,48 @@
 
         /* Radar Target Blip Ping */
         @keyframes radarBlip {
-            0%, 100% { transform: scale(0.85); opacity: 0.2; }
-            25% { transform: scale(1.35); opacity: 0.95; }
-            60% { transform: scale(1); opacity: 0.45; }
+            0% { transform: scale(1.3); opacity: 1; }
+            18% { transform: scale(1); opacity: 0.38; }
+            55%, 100% { transform: scale(.85); opacity: .08; }
         }
         .radar-blip {
-            animation: radarBlip 4.5s ease-in-out infinite;
+            opacity: .08;
+            animation: radarBlip 12s ease-out infinite 1s;
         }
-        .radar-blip-delay-1 { animation-delay: 1.3s; }
-        .radar-blip-delay-2 { animation-delay: 2.8s; }
-        .radar-blip-delay-3 { animation-delay: 3.6s; }
+        .radar-blip-delay-1 { animation-delay: 9.8s; }
+        .radar-blip-delay-2 { animation-delay: 4.4s; }
+        .radar-blip-delay-3 { animation-delay: 7.9s; }
+
+        .radar-contact {
+            opacity: 0;
+            animation: radarContactCrossing var(--crossing-time, 24s) linear infinite;
+        }
+        .radar-contact-secondary {
+            --crossing-time: 31s;
+            --start: 435px, 120px;
+            --end: 235px, 530px;
+            animation-delay: -4s;
+        }
+        @keyframes radarContactCrossing {
+            0% { transform: translate(var(--start, 90px, 407px)); opacity: 0; }
+            12% { opacity: .82; }
+            84% { opacity: .82; }
+            100% { transform: translate(var(--end, 510px, 193px)); opacity: 0; }
+        }
+        .radar-contact-lock {
+            opacity: 0;
+            animation: radarContactLock var(--crossing-time, 24s) linear infinite;
+            animation-delay: inherit;
+        }
+        @keyframes radarContactLock {
+            0%, 37%, 41%, 45%, 70%, 100% { opacity: 0; }
+            38%, 40%, 42%, 44%, 46%, 68% { opacity: .9; }
+        }
+        @media (prefers-reduced-motion: reduce) {
+            .radar-contact { animation: none; transform: translate(210px, 346px); opacity: .65; }
+            .radar-contact-secondary { transform: translate(380px, 235px); opacity: .45; }
+            .radar-contact-lock { animation: none; }
+        }
 
         /* Ambient Vertical HUD Scanline */
         @keyframes hudScan {
@@ -206,18 +258,33 @@
                 animation: none !important;
             }
         }
+        #participantDetailModal { --detail-accent: 56 189 248; }
+        #participantDetailModal[data-rank="1"] { --detail-accent: 251 191 36; }
+        #participantDetailModal[data-rank="3"] { --detail-accent: 251 146 60; }
+        .participant-detail-card {
+            border-color: rgb(var(--detail-accent) / .45);
+            background: linear-gradient(155deg, rgb(var(--detail-accent) / .19), #0b1933 44%, #040914 85%), #071124;
+        }
+        .participant-detail-accent { color: rgb(var(--detail-accent)); }
+        .participant-detail-fill {
+            background-color: rgb(var(--detail-accent));
+            color: #040914;
+        }
+        .participant-detail-border { border-color: rgb(var(--detail-accent) / .22); }
     </style>
 </head>
 <body class="text-slate-100 font-sans antialiased min-h-screen flex flex-col selection:bg-radar-500 selection:text-white relative overflow-x-hidden">
 
     <!-- INDONESIAN AIR FORCE RADAR UNIT — Animated Airspace Scope Backdrop -->
     <div class="fixed inset-0 pointer-events-none overflow-hidden z-0" aria-hidden="true">
+        <div class="absolute inset-0 command-room-backdrop"></div>
         <div class="absolute inset-0 radar-grid-bg"></div>
 
         <!-- Centered Ambient Radar Scope (PPI Display) -->
         <div class="absolute left-1/2 top-[34%] -translate-x-1/2 -translate-y-1/2 w-[540px] h-[540px] sm:w-[860px] sm:h-[860px] rounded-full opacity-55">
             <!-- Rotating Radar Sweep Beam -->
             <div class="absolute inset-0 rounded-full radar-sweep-cone"></div>
+            <div class="absolute inset-0 rounded-full radar-bearing-ticks"></div>
 
             <!-- Concentric Azimuth & Range Rings SVG -->
             <svg viewBox="0 0 600 600" class="w-full h-full" fill="none">
@@ -230,6 +297,20 @@
                 <line x1="10" y1="300" x2="590" y2="300" stroke="rgba(56,189,248,0.1)" stroke-width="1"/>
                 <line x1="95" y1="95" x2="505" y2="505" stroke="rgba(56,189,248,0.06)" stroke-width="1" stroke-dasharray="3 6"/>
                 <line x1="505" y1="95" x2="95" y2="505" stroke="rgba(56,189,248,0.06)" stroke-width="1" stroke-dasharray="3 6"/>
+                <g class="radar-contact" stroke="#86efac" stroke-width="1.25">
+                    <path class="radar-contact-trail" d="M-48 0 H-9" transform="rotate(-27)" stroke-dasharray="3 4" opacity=".56"/>
+                    <path d="M0 -5 L5 0 L0 5 L-5 0 Z" fill="#86efac"/>
+                    <path class="radar-contact-lock" d="M-12 -5 V-12 H-5 M5 -12 H12 V-5 M12 5 V12 H5 M-5 12 H-12 V5" stroke="#fbbf24"/>
+                    <path d="M7 -3 L19 -13 H25" opacity=".66"/>
+                    <text x="28" y="-10" fill="#a7f3d0" stroke="none" font-family="monospace" font-size="9">SIM 01</text>
+                </g>
+                <g class="radar-contact radar-contact-secondary" stroke="#7dd3fc" stroke-width="1.25">
+                    <path class="radar-contact-trail" d="M-46 0 H-9" transform="rotate(116)" stroke-dasharray="3 4" opacity=".55"/>
+                    <circle r="3" fill="#7dd3fc"/>
+                    <path class="radar-contact-lock" d="M-12 -5 V-12 H-5 M5 -12 H12 V-5 M12 5 V12 H5 M-5 12 H-12 V5" stroke="#fbbf24"/>
+                    <path d="M5 1 L16 8 H22" opacity=".65"/>
+                    <text x="25" y="11" fill="#bae6fd" stroke="none" font-family="monospace" font-size="9">SIM 02</text>
+                </g>
             </svg>
 
             <!-- Radar Echo Target Blips -->
@@ -241,10 +322,12 @@
 
         <!-- Subtle Horizontal HUD Scanline -->
         <div class="hud-scanline absolute left-0 right-0 top-0 h-[2px]"></div>
+        <div class="absolute inset-0 command-room-vignette"></div>
     </div>
 
     <!-- Top Command Navigation Bar -->
     <header class="sticky top-0 z-30 bg-airspace-950/85 backdrop-blur-xl border-b border-radar-400/20 shadow-[0_4px_24px_rgba(4,9,20,0.7)]">
+        <div class="command-room-edge absolute inset-x-0 top-0 h-px pointer-events-none" aria-hidden="true"></div>
         <div class="max-w-[96rem] mx-auto px-3.5 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
             <div class="flex items-center gap-2.5 sm:gap-3.5 min-w-0">
                 <!-- Satuan Radar TNI AU Logo (Transparent PNG) -->
@@ -387,7 +470,7 @@
 
     <!-- Participant Result Dossier Modal (Mobile-first Citation Card) -->
     <div id="participantDetailModal" onclick="if (event.target === this) window.__closeParticipantDetail()" class="fixed inset-0 bg-airspace-950/85 backdrop-blur-md z-50 hidden items-start justify-center overflow-y-auto px-3 py-4 sm:px-6">
-        <div class="hud-panel hud-corners relative my-auto w-full max-w-2xl bg-gradient-to-b from-airspace-850 via-airspace-900 to-airspace-950 border border-radar-400/35 rounded-3xl p-4 sm:p-6 text-center shadow-2xl overflow-hidden">
+        <div class="participant-detail-card hud-panel hud-corners relative my-auto w-full max-w-2xl border rounded-3xl p-4 sm:p-6 text-center shadow-2xl overflow-hidden">
             <!-- Animated Mini Radar Scope Behind Crest -->
             <div class="pointer-events-none absolute -top-16 left-1/2 -translate-x-1/2 w-56 h-56 rounded-full border border-radar-400/15 opacity-55 overflow-hidden" aria-hidden="true">
                 <div class="absolute inset-0 radar-sweep-cone-fast"></div>
@@ -400,6 +483,6 @@
         </div>
     </div>
 
-    <script src="/leaderboard.js?v=5"></script>
+    <script src="/leaderboard.js?v=7"></script>
 </body>
 </html>

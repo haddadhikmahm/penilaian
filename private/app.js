@@ -3912,11 +3912,6 @@ function renderRankingTab() {
         : (rankingExams.find(exam => exam.id === selectedExamFilter) || null);
     const hasExams = rankingExams.length > 0;
 
-    const avgEl = document.getElementById('statAvgScore');
-    const passedCountEl = document.getElementById('statPassedCount');
-    const passedRateEl = document.getElementById('statPassedRate');
-    const failedCountEl = document.getElementById('statFailedCount');
-    const failedRateEl = document.getElementById('statFailedRate');
     const paginationEl = document.getElementById('rankingPagination');
 
     const rankingThead = document.getElementById('rankingTableHead');
@@ -3925,7 +3920,7 @@ function renderRankingTab() {
     const isEnglish = getExamScoringMode(selectedExam) === 'englishTest';
     const englishCategories = isEnglish ? (selectedExam.categories || []) : [];
     const middleColLabel = isOverallMode ? 'Exams Graded' : 'Correct';
-    const colSpan = 8 + (isEnglish ? englishCategories.length : (isDirectMode ? 0 : 1));
+    const colSpan = 7 + (isEnglish ? englishCategories.length : (isDirectMode ? 0 : 1));
 
     if (rankingThead) {
         rankingThead.innerHTML = `<tr>
@@ -3939,16 +3934,10 @@ function renderRankingTab() {
                 ? englishCategories.map(category => `<th class="py-3 px-4 text-center">${escapeHtml(formatCategoryName(category.name))}</th>`).join('')
                 : (isDirectMode ? '' : `<th class="py-3 px-4 text-center">${middleColLabel}</th>`)}
             <th class="py-3 px-4 text-right">${isOverallMode ? 'Average' : (isEnglish ? 'Total L & R' : 'Final Score')}</th>
-            <th class="py-3 px-4 text-center">Status</th>
         </tr>`;
     }
 
     if (!hasExams || (!isOverallMode && !selectedExam)) {
-        avgEl.textContent = '0.00';
-        passedCountEl.textContent = '0';
-        passedRateEl.textContent = '0%';
-        failedCountEl.textContent = '0';
-        failedRateEl.textContent = '0%';
         document.getElementById('podiumContainer').classList.add('hidden');
         document.getElementById('podiumContainer').classList.remove('grid');
         if (paginationEl) paginationEl.classList.add('hidden');
@@ -3989,25 +3978,6 @@ function renderRankingTab() {
     });
 
     const gradedList = filteredRanked.filter(r => r.isGraded);
-    const passFailList = gradedList.filter(r => r.isPassed !== null);
-
-    const passedCount = passFailList.filter(r => r.isPassed === true).length;
-    const failedCount = passFailList.filter(r => r.isPassed === false).length;
-    const passPct = passFailList.length > 0 ? Math.round((passedCount / passFailList.length) * 100) : 0;
-    const failPct = passFailList.length > 0 ? 100 - passPct : 0;
-    passedCountEl.textContent = passedCount;
-    passedRateEl.textContent = `${passPct}% of graded`;
-    failedCountEl.textContent = failedCount;
-    failedRateEl.textContent = `${failPct}% of graded`;
-
-
-    if (gradedList.length === 0) {
-        avgEl.textContent = '0.00';
-    } else {
-        const scores = gradedList.map(g => g.finalScore);
-        const avg = scores.reduce((a, b) => a + b, 0) / scores.length;
-        avgEl.textContent = avg.toFixed(2);
-    }
 
     // Top 3 Podium Cards (1 representative per Rank 1, 2, 3 — highest military rank then smallest NRP on ties)
     const podiumContainer = document.getElementById('podiumContainer');
@@ -4058,7 +4028,6 @@ function renderRankingTab() {
                     <div class="text-2xl font-extrabold font-mono tabular-nums ${theme.scoreText}">${item.finalScore}</div>
                     <div class="flex items-center justify-end gap-1.5 mt-0.5">
                         <span class="text-[11px] font-mono text-slate-500">${item.detailText}</span>
-                        ${renderPassBadgeHtml(item.status)}
                     </div>
                 </div>
             </div>`;
@@ -4111,15 +4080,9 @@ function renderRankingTab() {
             ${isEnglish
                 ? englishCategories.map(category => `<td class="py-3 px-4 text-center font-mono text-xs text-slate-600">${item.categoryCorrectCounts?.[category.id] ?? '&mdash;'}</td>`).join('')
                 : (isDirectMode ? '' : `<td class="py-3 px-4 text-center font-mono text-xs font-medium text-slate-600">${item.detailText}</td>`)}
-            <td class="py-3 px-4 text-right font-mono tabular-nums font-bold text-sm sm:text-base ${!item.isGraded ? (isEntryTestMode && item.hasAnyScore ? 'text-brand-600' : 'text-slate-400') : (item.isPassed === true ? 'text-emerald-700' : (item.isPassed === false ? 'text-rose-600' : 'text-brand-700'))}">
+            <td class="py-3 px-4 text-right font-mono tabular-nums font-bold text-sm sm:text-base ${!item.isGraded ? (isEntryTestMode && item.hasAnyScore ? 'text-brand-600' : 'text-slate-400') : 'text-brand-700'}">
                 ${item.isGraded || (isEntryTestMode && item.hasAnyScore) ? item.finalScore : '—'}
-            </td>
-            <td class="py-3 px-4 text-center">
-                ${item.isGraded || (isEntryTestMode && item.hasAnyScore) ? renderPassBadgeHtml(item.status) : '<span class="text-xs font-mono text-slate-400">—</span>'}
                 ${item.scoreNote ? `<div class="mt-1 text-[10px] text-slate-600">${escapeHtml(item.scoreNote)}</div>` : ''}
-                ${isEntryTestMode && item.failedCategories?.length
-                ? `<div class="mt-1 text-[10px] leading-tight text-rose-700 whitespace-normal">${item.failedCategories.map(category => `${escapeHtml(formatCategoryName(category.name))} (${category.correct}/${category.minCorrect})`).join(', ')}</div>`
-                : ''}
             </td>
         </tr>`;
     }).join('');
