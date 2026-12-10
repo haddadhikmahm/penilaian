@@ -2504,8 +2504,7 @@ function computeRankedList(exam) {
     return sortAndAssignRanks(list);
 }
 
-function computeOverallRankedList() {
-    const exams = appState.exams || [];
+function computeOverallRankedList(exams) {
     const examsWithPassing = exams.filter(exam => getExamPassingScore(exam) !== null);
     const globalAvgPassingScore = examsWithPassing.length > 0
         ? formatCleanNumber(examsWithPassing.reduce((sum, exam) => sum + getExamPassingScore(exam), 0) / examsWithPassing.length)
@@ -3173,13 +3172,19 @@ function getExamsForBatchAndUnitFilter(batchFilter = 'all', unitFilter = 'all') 
 
 let pendingRankingExamId = null;
 
+function includeExamInRanking(exam) {
+    return !isStrictCategoryPass(exam) ||
+        document.getElementById('rankingIncludeEntryTest')?.checked === true;
+}
+
 function syncRankingCascadeFilters() {
     const examSelectEl = document.getElementById('rankingExamFilter');
     if (!examSelectEl) return;
 
     const batchEl = document.getElementById('rankingBatchFilter');
     let selectedBatch = populateBatchFilterSelect('rankingBatchFilter', appState.participants);
-    const preferredExamId = pendingRankingExamId;
+    const preferredExam = appState.exams.find(exam => exam.id === pendingRankingExamId);
+    const preferredExamId = preferredExam && includeExamInRanking(preferredExam) ? preferredExam.id : null;
     if (preferredExamId && batchEl) {
         const matchesExam = batch => getExamsForBatchAndUnitFilter(batch).some(exam => exam.id === preferredExamId);
         if (selectedBatch === 'all' || !matchesExam(selectedBatch)) {
@@ -3191,7 +3196,7 @@ function syncRankingCascadeFilters() {
         if (unitEl) unitEl.value = 'all';
     }
     const selectedUnit = populateUnitFilterSelect('rankingSatradFilter', selectedBatch, appState.participants);
-    const eligibleExams = getExamsForBatchAndUnitFilter(selectedBatch, selectedUnit);
+    const eligibleExams = getExamsForBatchAndUnitFilter(selectedBatch, selectedUnit).filter(includeExamInRanking);
 
     const previousVal = preferredExamId || examSelectEl.value || 'all';
     const selectedExamExists = eligibleExams.some(exam => exam.id === previousVal);
@@ -3901,10 +3906,11 @@ function renderRankingTab() {
     const totalParticipants = appState.participants.length;
     const selectedExamFilter = document.getElementById('rankingExamFilter')?.value || 'all';
     const isOverallMode = selectedExamFilter === 'all';
+    const rankingExams = appState.exams.filter(includeExamInRanking);
     const selectedExam = isOverallMode
         ? null
-        : (appState.exams.find(e => e.id === selectedExamFilter) || null);
-    const hasExams = appState.exams.length > 0;
+        : (rankingExams.find(exam => exam.id === selectedExamFilter) || null);
+    const hasExams = rankingExams.length > 0;
 
     const avgEl = document.getElementById('statAvgScore');
     const passedCountEl = document.getElementById('statPassedCount');
@@ -3962,7 +3968,7 @@ function renderRankingTab() {
         lastRankingFilterKey = filterKey;
     }
 
-    const fullRankedList = isOverallMode ? computeOverallRankedList() : computeRankedList(selectedExam);
+    const fullRankedList = isOverallMode ? computeOverallRankedList(rankingExams) : computeRankedList(selectedExam);
     const filteredRanked = fullRankedList.filter(item => {
         const pBatch = getParticipantBatch(item);
         const matchText =
@@ -6959,6 +6965,7 @@ function buildSingleExamSheetSpec(exam, filters, sheetNameOverride = 'Leaderboar
 }
 
 async function exportLeaderboardToExcel() {
+    syncRankingCascadeFilters();
     const selectedExamFilter = document.getElementById('rankingExamFilter')?.value || 'all';
     if (selectedExamFilter === 'all') {
         await exportOverallResultsToExcel();
@@ -6968,12 +6975,13 @@ async function exportLeaderboardToExcel() {
 }
 
 async function exportOverallResultsToExcel() {
-    if (appState.exams.length === 0) {
+    const rankingExams = appState.exams.filter(includeExamInRanking);
+    if (rankingExams.length === 0) {
         showToast('No exams available to export.', 'warning');
         return;
     }
     const filters = getRankingExportFilters();
-    const rankedList = filterRankedListForExport(computeOverallRankedList(), filters);
+    const rankedList = filterRankedListForExport(computeOverallRankedList(rankingExams), filters);
     const gradedList = rankedList.filter(r => r.isGraded);
     if (rankedList.length === 0) {
         showToast('No participant data matches the selected filter.', 'warning');
@@ -6981,7 +6989,7 @@ async function exportOverallResultsToExcel() {
     }
 
     const usedSheetNames = new Set(['overall leaderboard']);
-    const perExamEntries = appState.exams
+    const perExamEntries = rankingExams
         .map(exam => {
             const tabName = allocateExcelSheetName(exam.title || 'Exam', usedSheetNames);
             const spec = buildSingleExamSheetSpec(exam, filters, tabName);
@@ -6996,7 +7004,7 @@ async function exportOverallResultsToExcel() {
     }));
 
     const seenIds = new Set();
-    const canLinkTabsById = examTabRefs.length === appState.exams.length && rankedList.every(p => {
+    const canLinkTabsById = examTabRefs.length === rankingExams.length && rankedList.every(p => {
         const key = String(p.nrp || '').trim();
         if (!key || key === '-' || seenIds.has(key)) return false;
         seenIds.add(key);
@@ -7011,11 +7019,11 @@ async function exportOverallResultsToExcel() {
         ? (scores.reduce((acc, s) => acc + s, 0) / gradedList.length).toFixed(2)
         : '0.00';
     const highestScore = gradedList.length > 0 ? Math.max(...scores).toFixed(2) : '0.00';
-    const examsWithPass = appState.exams.filter(ex => getExamPassingScore(ex) !== null);
+    const examsWithPass = rankingExams.filter(ex => getExamPassingScore(ex) !== null);
     const avgPassingScore = examsWithPass.length > 0
         ? Number((examsWithPass.reduce((sum, ex) => sum + getExamPassingScore(ex), 0) / examsWithPass.length).toFixed(2))
         : null;
-    const examPassingSummary = appState.exams
+    const examPassingSummary = rankingExams
         .map(ex => {
             const p = getExamPassingScore(ex);
             return `${ex.title}: ${p !== null ? p : 'None'}`;
@@ -7027,7 +7035,7 @@ async function exportOverallResultsToExcel() {
         : null;
 
     const summaryEntries = [
-        ['Scope', `All Exams (${appState.exams.length})`],
+        ['Scope', `All Exams (${rankingExams.length})`],
         ['Batch Filter', filters.batchFilter === 'all' ? 'All Batches' : (filters.batchFilter === '__unassigned__' ? 'Unassigned Batch' : filters.batchFilter)],
         ['Unit Filter', filters.unitFilter === 'all' ? 'All Units' : filters.unitFilter]
     ];
@@ -7048,11 +7056,11 @@ async function exportOverallResultsToExcel() {
     summaryEntries.push(['Highest Average', Number(highestScore), 'summaryValueMetric']);
     summaryEntries.push(['Export Timestamp', new Date().toLocaleString('en-US')]);
 
-    const examsCount = appState.exams.length;
+    const examsCount = rankingExams.length;
     const tableColumns = makeReportLeadingColumns();
     const leadingCount = tableColumns.length;
     const columnGroups = [];
-    const examColumns = appState.exams.map(exam => {
+    const examColumns = rankingExams.map(exam => {
         const mode = getExamScoringMode(exam);
         const categories = isCategoryScoringMode(mode) ? (exam.categories || []) : [];
         const startColumn = tableColumns.length;
